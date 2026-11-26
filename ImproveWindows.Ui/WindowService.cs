@@ -269,9 +269,23 @@ internal sealed class WindowService : AppService
                 return;
             }
 
+            // Docked to a side at full height: the top quadrants are for the meeting, so go to the bottom quadrant of that side
+            if (_meetingState == MeetingState.Window && GetDockedFullHeightSide(automationElement, name) is { } dockedLeft)
+            {
+                PutWindowInQuadrant(automationElement, dockedLeft, top: false, windowPosInsertAfter);
+                return;
+            }
+
             if (_meetingState is MeetingState.Thumbnail or MeetingState.None && ShouldBeFullScreen(automationElement, name, process))
             {
                 MaximizeWindow(automationElement);
+                return;
+            }
+
+            // Back to full height after the meeting (or in compact view)
+            if (_meetingState is MeetingState.Thumbnail or MeetingState.None && GetBottomQuadrantSide(automationElement, name) is { } quadrantLeft)
+            {
+                PutWindowInVerticalHalf(automationElement, quadrantLeft, windowPosInsertAfter);
                 return;
             }
 
@@ -331,6 +345,41 @@ internal sealed class WindowService : AppService
     {
         return process.Equals("claude", StringComparison.OrdinalIgnoreCase)
             && name.Equals("Claude", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// True for left, false for right, null when not docked to a side at full height.
+    /// </summary>
+    private static bool? GetDockedFullHeightSide(AutomationElement automationElement, string name)
+    {
+        return GetSideAt(automationElement, name, top: true, FullWindowHeight);
+    }
+
+    /// <summary>
+    /// True for left, false for right, null when not in a bottom quadrant.
+    /// </summary>
+    private static bool? GetBottomQuadrantSide(AutomationElement automationElement, string name)
+    {
+        return GetSideAt(automationElement, name, top: false, HalvedWindowHeight(top: false));
+    }
+
+    private static bool? GetSideAt(AutomationElement automationElement, string name, bool top, int height)
+    {
+        if (name.Contains("(Remote)", StringComparison.OrdinalIgnoreCase)
+            || !IsAboutSize(automationElement, HalvedWindowWidth, height, loose: true))
+        {
+            return null;
+        }
+
+        foreach (var left in (bool[]) [true, false])
+        {
+            if (IsAboutPosition(automationElement, GetPosX(left), GetPosY(top), loose: true))
+            {
+                return left;
+            }
+        }
+
+        return null;
     }
 
     private static bool ShouldPutToLowerHalfInMeetings(AutomationElement automationElement, string name, string process)
