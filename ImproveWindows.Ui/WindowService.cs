@@ -263,6 +263,13 @@ internal sealed class WindowService : AppService
                 return;
             }
 
+            // Wherever it is (maximized included), like Claude docked right; it goes back to the right half after the meeting
+            if (_meetingState == MeetingState.Window && IsApolloWindow(name, process))
+            {
+                PutWindowInQuadrant(automationElement, left: false, top: false, windowPosInsertAfter);
+                return;
+            }
+
             if (_meetingState == MeetingState.Window && ShouldPutToLowerHalfInMeetings(automationElement, name, process))
             {
                 PutWindowInHorizontalHalf(automationElement, false, windowPosInsertAfter, loose: true);
@@ -345,6 +352,15 @@ internal sealed class WindowService : AppService
     {
         return process.Equals("claude", StringComparison.OrdinalIgnoreCase)
             && name.Equals("Claude", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The Apollo Orchestrator app, installed from Chrome or Edge.
+    /// </summary>
+    private static bool IsApolloWindow(string name, string process)
+    {
+        return name.StartsWith("Apollo Orchestrator", StringComparison.Ordinal)
+            && (process.Equals("chrome", StringComparison.OrdinalIgnoreCase) || process.Equals("msedge", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
