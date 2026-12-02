@@ -15,3 +15,13 @@ SetForegroundWindow
 GetSystemMetrics
 MonitorFromPoint
 GetMonitorInfo
+MFCreateSensorActivityMonitor
+IMFSensorActivitiesReportCallback
+IMFSensorActivitiesReport
+IMFSensorActivityReport
+IMFSensorProcessActivity
+IMFSensorActivityMonitor
+MFStartup
+MFShutdown
+MF_VERSION
+MFSTARTUP_FULL

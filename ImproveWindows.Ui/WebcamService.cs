@@ -7,6 +7,8 @@ namespace ImproveWindows.Ui;
 /// <summary>
 /// The C615 forgets its image settings (white balance, brightness, ...) whenever it resets
 /// (reconnect, sleep, reboot, sometimes when an app opens it), so the saved settings are re-applied whenever they drift.
+/// Optionally drives exposure, white balance and focus itself from the face (the camera's own auto modes aren't good)
+/// while an app uses the camera.
 /// </summary>
 internal sealed class WebcamService : AppService
 {
@@ -16,15 +18,52 @@ internal sealed class WebcamService : AppService
     // The camera can take a few seconds to come back after resume / unlock
     private static readonly TimeSpan DelayAfterSystemEvent = TimeSpan.FromSeconds(3);
 
+    // Long enough for a written exposure to show in the next measured frame
+    private static readonly TimeSpan ExposureInterval = TimeSpan.FromSeconds(1);
+    private const int ExposureLogEvery = 60;
+    private static readonly TimeSpan NoFaceHold = TimeSpan.FromSeconds(10);
+
+    // Long enough for the lens to move and a frame to come at the new position
+    private static readonly TimeSpan FocusInterval = TimeSpan.FromMilliseconds(400);
+
     private readonly WebcamSettingsStore _store = new();
     private readonly SemaphoreSlim _checkNow = new(0);
     private bool? _wasConnected;
     private volatile bool _isEditing;
+    private volatile bool _isPreviewRunning;
+    private volatile ExposureSettings _exposure = ExposureSettings.Default;
+    private volatile ExposureSettings? _exposureWhileEditing;
+
+    private readonly Lock _statusLock = new();
+    private string _settingsStatus = "Starting";
+    private bool _settingsStatusIsError;
+    private string? _exposureStatus;
+
+    // Only used by the image loop
+    private readonly FocusController _focus = new();
+    private BrightnessMeter? _meter;
+    private UvcCamera? _camera;
+    private DateTime _lastFaceAt = DateTime.MinValue;
+    private int _ticks;
+
+    /// <summary>
+    /// The exposure settings in effect: while the settings window is open, the ones being edited, live.
+    /// </summary>
+    public ExposureSettings Exposure => _exposureWhileEditing ?? _exposure;
+
+    /// <summary>
+    /// Null while the service isn't measuring.
+    /// </summary>
+    public ExposureReading? LastReading { get; private set; }
 
     protected override async Task StartAsync(CancellationToken cancellationToken)
     {
         SystemEvents.SessionSwitch += OnSessionSwitch;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+        _exposure = _store.LoadExposure();
+        // Off the UI thread: frames are copied and averaged every second
+        var exposureTask = Task.Run(() => RunExposureAsync(cancellationToken), cancellationToken);
 
         try
         {
@@ -36,7 +75,7 @@ internal sealed class WebcamService : AppService
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    SetStatus("Error", true);
+                    SetSettingsStatus("Error", true);
                     LogError(e);
                 }
 
@@ -51,29 +90,64 @@ internal sealed class WebcamService : AppService
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             _wasConnected = null;
+
+            try
+            {
+                await exposureTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
     }
 
     public void BeginEditing()
     {
+        _exposureWhileEditing = _exposure;
         _isEditing = true;
-        SetStatus("Editing settings");
+        SetSettingsStatus("Editing settings");
+    }
+
+    /// <summary>
+    /// Applied live while editing, until saved or canceled.
+    /// </summary>
+    public void EditExposure(ExposureSettings settings)
+    {
+        _exposureWhileEditing = settings;
+    }
+
+    /// <summary>
+    /// While the settings window's preview streams, the face is measured from it too.
+    /// </summary>
+    public void SetPreviewRunning(bool isRunning)
+    {
+        _isPreviewRunning = isRunning;
     }
 
     public void EndEditing()
     {
         _isEditing = false;
+        _isPreviewRunning = false;
+        _exposureWhileEditing = null;
         _ = _checkNow.Release();
     }
 
-    public void SaveSettings(string cameraName, IReadOnlyCollection<WebcamSetting> settings)
+    public void SaveSettings(string cameraName, IReadOnlyCollection<WebcamSetting> settings, ExposureSettings exposure)
     {
         _store.Save(settings);
+        _store.SaveExposure(exposure);
+        _exposure = exposure;
+
         LogInfo($"Saved {settings.Count} settings from {cameraName} to {_store.FilePath}");
         foreach (var setting in settings)
         {
             LogInfo($"  {Describe(setting)}");
         }
+
+        LogInfo(
+            $"Driven by this service: exposure {(exposure.Enabled ? $"on, target brightness {exposure.TargetBrightness}" : "off")}, "
+            + $"white balance {(exposure.WhiteBalance ? "on" : "off")}, focus {(exposure.Focus ? "on" : "off")}"
+        );
     }
 
     private void EnsureSettings()
@@ -86,7 +160,7 @@ internal sealed class WebcamService : AppService
         var saved = _store.Load();
         if (saved is null)
         {
-            SetStatus("No saved settings, set them with ⚙");
+            SetSettingsStatus("No saved settings, set them with ⚙");
             return;
         }
 
@@ -99,7 +173,7 @@ internal sealed class WebcamService : AppService
             }
 
             _wasConnected = false;
-            SetStatus("Camera not connected");
+            SetSettingsStatus("Camera not connected");
             return;
         }
 
@@ -110,21 +184,23 @@ internal sealed class WebcamService : AppService
 
         _wasConnected = true;
 
+        var driven = Exposure;
         var drifted = saved
             .Where(s => !s.IsDrivenByCamera(saved))
+            .Where(s => !driven.Drives(s))
             .Where(s => current.Value.Settings.FirstOrDefault(c => c.Kind == s.Kind && c.Property == s.Property) is not { } c || !s.Matches(c))
             .ToArray();
 
         if (drifted.Length == 0)
         {
-            SetStatus("Settings ok");
+            SetSettingsStatus("Settings ok");
             return;
         }
 
         var results = UvcCamera.Write(CameraNameMatch, drifted);
         if (results is null)
         {
-            SetStatus("Camera not connected");
+            SetSettingsStatus("Camera not connected");
             return;
         }
 
@@ -135,7 +211,290 @@ internal sealed class WebcamService : AppService
         }
 
         LogInfo($"Re-applied {string.Join(", ", drifted.Select(Describe))}");
-        SetStatus($"Re-applied {drifted.Length} settings at {DateTime.Now:HH:mm}", failures.Length > 0);
+        SetSettingsStatus($"Re-applied {drifted.Length} settings at {DateTime.Now:HH:mm}", failures.Length > 0);
+    }
+
+    /// <summary>
+    /// Only measures while another app streams, so the camera (and its light) never turns on just for this.
+    /// </summary>
+    private async Task RunExposureAsync(CancellationToken cancellationToken)
+    {
+        using var activity = new CameraActivity(CameraNameMatch);
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                // Faster while focusing: each lens position needs a frame
+                await Task.Delay(_focus.IsBusy ? FocusInterval : ExposureInterval, cancellationToken);
+
+                try
+                {
+                    var settings = Exposure;
+
+                    // The settings window's preview is this app's own stream, so it's told directly
+                    if (!settings.IsAnyEnabled || !(_isPreviewRunning || activity.IsUsedByOtherApp))
+                    {
+                        await StopMeasuringAsync();
+                        SetExposureStatus(settings.IsAnyEnabled ? "image idle" : null);
+                        continue;
+                    }
+
+                    await AdjustImageAsync(settings);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    LogError(e);
+                    SetExposureStatus("image error");
+                    await StopMeasuringAsync();
+                }
+            }
+        }
+        finally
+        {
+            await StopMeasuringAsync();
+            SetExposureStatus(null);
+        }
+    }
+
+    private async Task AdjustImageAsync(ExposureSettings settings)
+    {
+        if (_meter is null)
+        {
+            _meter = await BrightnessMeter.StartAsync(CameraNameMatch);
+            _camera = UvcCamera.Open(CameraNameMatch);
+            if (_meter is null || _camera is null)
+            {
+                await StopMeasuringAsync();
+                SetExposureStatus("image: camera not found");
+                return;
+            }
+
+            LogInfo("Image: camera in use, measuring");
+        }
+
+        var measurement = await _meter.MeasureAsync();
+        if (measurement is null)
+        {
+            LastReading = null;
+            SetExposureStatus("image: waiting for frames");
+            return;
+        }
+
+        var controls = _camera!.GetControls().ToDictionary(x => x.Setting.Property);
+        if (measurement.Face is not null)
+        {
+            _lastFaceAt = DateTime.UtcNow;
+        }
+
+        // Exposure and white balance wait while the lens searches, so the sharpness only changes with the focus
+        var focus = settings.Focus ? AdjustFocus(measurement, controls) : null;
+        var (state, exposure, gain) = settings.Enabled && !_focus.IsBusy
+            ? AdjustExposure(measurement, settings.TargetBrightness, controls)
+            : ("exposure off", Value(controls, "Exposure"), Value(controls, "Gain"));
+        var whiteBalance = settings.WhiteBalance && !_focus.IsBusy ? AdjustWhiteBalance(measurement, controls) : null;
+
+        LastReading = new ExposureReading(
+            measurement,
+            settings.TargetBrightness,
+            exposure,
+            gain,
+            state,
+            whiteBalance,
+            focus,
+            settings.Focus ? _focus.State : "focus off",
+            DateTime.UtcNow
+        );
+
+        var parts = new List<string>();
+        if (settings.Enabled)
+        {
+            parts.Add($"{state}: brightness {ExposureController.MeteredBrightness(measurement, settings.TargetBrightness):0}/{settings.TargetBrightness}, exposure {exposure}, gain {gain}");
+        }
+
+        if (whiteBalance is not null)
+        {
+            parts.Add($"white balance {whiteBalance}K");
+        }
+
+        if (focus is not null)
+        {
+            parts.Add($"{_focus.State} {focus}");
+        }
+
+        SetExposureStatus(string.Join(", ", parts));
+
+        if (++_ticks % ExposureLogEvery == 0)
+        {
+            LogInfo($"Image: {string.Join(", ", parts)}");
+        }
+    }
+
+    /// <returns>The state shown, and the exposure and gain now set.</returns>
+    private (string State, int Exposure, int Gain) AdjustExposure(Measurement measurement, int target, Dictionary<string, WebcamControl> controls)
+    {
+        if (!controls.TryGetValue("Exposure", out var exposure) || !controls.TryGetValue("Gain", out var gain))
+        {
+            return ("no exposure or gain control", 0, 0);
+        }
+
+        var brightness = ExposureController.MeteredBrightness(measurement, target);
+
+        // Looking away or leaning out of frame for a moment shouldn't change the exposure for the room
+        var isHolding = measurement.Face is null && DateTime.UtcNow - _lastFaceAt < NoFaceHold;
+        var state = measurement.Face is not null ? "face" : isHolding ? "no face, holding" : "no face, whole frame";
+
+        var next = isHolding ? null : ExposureController.Next(brightness, target, exposure, gain);
+
+        // The camera may have switched back to its own auto exposure when it reset
+        if (next is null && (exposure.Setting.Auto || gain.Setting.Auto))
+        {
+            next = (exposure.Setting.Value, gain.Setting.Value);
+        }
+
+        if (next is not { } values)
+        {
+            return (state, exposure.Setting.Value, gain.Setting.Value);
+        }
+
+        Write(exposure, values.Exposure);
+        Write(gain, values.Gain);
+
+        // Gain moves a little every second: only the exposure steps are worth logging
+        if (values.Exposure != exposure.Setting.Value)
+        {
+            LogInfo(
+                $"Exposure: {state}, brightness {brightness:0} for target {target}: "
+                + $"exposure {exposure.Setting.Value} → {values.Exposure}, gain {gain.Setting.Value} → {values.Gain}"
+            );
+        }
+
+        return (state, values.Exposure, values.Gain);
+    }
+
+    /// <returns>The white balance now set, null without the control.</returns>
+    private int? AdjustWhiteBalance(Measurement measurement, Dictionary<string, WebcamControl> controls)
+    {
+        if (!controls.TryGetValue("WhiteBalance", out var whiteBalance))
+        {
+            return null;
+        }
+
+        var next = WhiteBalanceController.Next(measurement.Neutral, whiteBalance);
+        if (next is null && whiteBalance.Setting.Auto)
+        {
+            next = whiteBalance.Setting.Value;
+        }
+
+        if (next is not { } value)
+        {
+            return whiteBalance.Setting.Value;
+        }
+
+        Write(whiteBalance, value);
+        return value;
+    }
+
+    /// <returns>The focus now set, null without the control.</returns>
+    private int? AdjustFocus(Measurement measurement, Dictionary<string, WebcamControl> controls)
+    {
+        if (!controls.TryGetValue("Focus", out var focus))
+        {
+            return null;
+        }
+
+        // Without a face there's nothing to focus on: keep the lens where it is
+        if (measurement is not { Sharpness: { } sharpness, Face: { } face })
+        {
+            if (focus.Setting.Auto)
+            {
+                Write(focus, focus.Setting.Value);
+            }
+
+            return focus.Setting.Value;
+        }
+
+        var wasBusy = _focus.IsBusy;
+        var next = _focus.Next(sharpness, face.Width, focus);
+        if (!wasBusy && _focus.IsBusy)
+        {
+            LogInfo($"Focus: {_focus.State} from {focus.Setting.Value}, sharpness {sharpness:0.0}");
+        }
+
+        if (next is not { } value)
+        {
+            return focus.Setting.Value;
+        }
+
+        Write(focus, value);
+        if (_focus.State == "in focus")
+        {
+            LogInfo($"Focus: settled at {value}");
+        }
+
+        return value;
+    }
+
+    private static int Value(Dictionary<string, WebcamControl> controls, string property)
+    {
+        return controls.TryGetValue(property, out var control) ? control.Setting.Value : 0;
+    }
+
+    private void Write(WebcamControl control, int value)
+    {
+        var result = _camera!.Set(control.Setting with { Value = value, Auto = false });
+        if (result != 0)
+        {
+            LogInfo($"Image: writing {control.Setting.Property} {value} failed: 0x{result:X8}");
+        }
+    }
+
+    private async Task StopMeasuringAsync()
+    {
+        LastReading = null;
+        _focus.Reset();
+
+        _camera?.Dispose();
+        _camera = null;
+
+        if (_meter is not null)
+        {
+            var stopping = _meter;
+            _meter = null;
+            LogInfo("Image: stopped measuring");
+            await stopping.DisposeAsync();
+        }
+    }
+
+    private void SetSettingsStatus(string status, bool isError = false)
+    {
+        lock (_statusLock)
+        {
+            _settingsStatus = status;
+            _settingsStatusIsError = isError;
+            UpdateStatus();
+        }
+    }
+
+    private void SetExposureStatus(string? status)
+    {
+        lock (_statusLock)
+        {
+            if (status == _exposureStatus)
+            {
+                return;
+            }
+
+            _exposureStatus = status;
+            UpdateStatus();
+        }
+    }
+
+    private void UpdateStatus()
+    {
+        // Keyed on the settings status only, so the changing brightness numbers don't flood the log
+        var message = _exposureStatus is null ? _settingsStatus : $"{_settingsStatus} · {_exposureStatus}";
+        SetStatusKey(_settingsStatus, message, _settingsStatusIsError);
     }
 
     private static string Describe(WebcamSetting setting)
@@ -166,6 +525,9 @@ internal sealed class WebcamService : AppService
         if (disposing)
         {
             _checkNow.Dispose();
+
+            // Normally already released when the image loop stops
+            _camera?.Dispose();
         }
 
         base.Dispose(disposing);

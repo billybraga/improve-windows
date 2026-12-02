@@ -8,29 +8,87 @@
         <Label Name="CameraName" FontWeight="Bold" DockPanel.Dock="Top"></Label>
         <!-- 16:9 like the 1080p stream -->
         <Grid Name="PreviewBox" DockPanel.Dock="Top" Width="960" Height="540" Margin="0,0,0,10" Background="Black">
-            <!-- Mirrored, like looking into a mirror -->
-            <Image Name="Preview" Stretch="Uniform" RenderTransformOrigin="0.5,0.5">
-                <Image.RenderTransform>
+            <!-- Mirrored, like looking into a mirror; the face box is drawn in the frame's coordinates, so it's mirrored with it -->
+            <Grid RenderTransformOrigin="0.5,0.5">
+                <Grid.RenderTransform>
                     <ScaleTransform ScaleX="-1"/>
-                </Image.RenderTransform>
-            </Image>
+                </Grid.RenderTransform>
+                <Image Name="Preview" Stretch="Uniform"/>
+                <Canvas Name="FaceOverlay">
+                    <Rectangle Name="FaceRectangle" Stroke="LimeGreen" StrokeThickness="2" Visibility="Collapsed"/>
+                    <Rectangle Name="MeteredRectangle" Stroke="LimeGreen" StrokeThickness="1" StrokeDashArray="4 3"
+                               Visibility="Collapsed"/>
+                </Canvas>
+            </Grid>
             <TextBlock Name="PreviewStatus" Foreground="Gray" HorizontalAlignment="Center" VerticalAlignment="Center"
                        TextWrapping="Wrap">Starting preview…</TextBlock>
         </Grid>
+
+        <GroupBox Header="Image from my face" DockPanel.Dock="Top" Margin="0,0,0,10" Padding="5">
+            <StackPanel>
+                <CheckBox Name="ExposureEnabled" Margin="0,0,0,5" Click="ExposureEnabledClick">
+                    Expose for my face (this app sets Exposure and Gain instead of the camera's auto exposure)
+                </CheckBox>
+                <Grid Name="ExposureTargetRow">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="160"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="50"/>
+                    </Grid.ColumnDefinitions>
+                    <Label Grid.Column="0" VerticalAlignment="Center">Face brightness</Label>
+                    <TextBlock Grid.Column="1" VerticalAlignment="Center" Foreground="Gray" Margin="4,0">darker</TextBlock>
+                    <Slider Name="ExposureTarget" Grid.Column="2" Minimum="60" Maximum="190" SmallChange="1" LargeChange="10"
+                            TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center"
+                            ValueChanged="ExposureTargetChanged"/>
+                    <TextBlock Grid.Column="3" VerticalAlignment="Center" Foreground="Gray" Margin="4,0">brighter</TextBlock>
+                    <Label Name="ExposureTargetValue" Grid.Column="4" VerticalAlignment="Center"/>
+                </Grid>
+                <TextBlock Name="ExposureLive" Margin="5,5,5,0" FontFamily="Consolas" TextWrapping="Wrap"/>
+                <TextBlock Margin="5,5,5,0" Foreground="Gray" TextWrapping="Wrap">
+                    While an app (Teams, this window's preview, …) uses the camera, the face is found once a second and the
+                    middle of it (dashed box) is metered: Exposure goes up or down until the face's average brightness reaches
+                    the target, without its brightest 5% (shine) going above 225. Gain only fills between exposure steps.
+                    Without a face for 10 s, the whole image is metered instead.
+                </TextBlock>
+
+                <CheckBox Name="WhiteBalanceEnabled" Margin="0,12,0,0" Click="ExposureEnabledClick">
+                    Balance colors (this app sets White balance instead of the camera)
+                </CheckBox>
+                <TextBlock Name="WhiteBalanceLive" Margin="5,5,5,0" FontFamily="Consolas" TextWrapping="Wrap"/>
+                <TextBlock Margin="5,5,5,0" Foreground="Gray" TextWrapping="Wrap">
+                    The nearly grey parts of the image outside the face (walls, sheets, …) should come out grey: the white
+                    balance temperature moves until their blue and red are within 3% of each other.
+                </TextBlock>
+
+                <CheckBox Name="FocusEnabled" Margin="0,12,0,0" Click="ExposureEnabledClick">
+                    Focus on my face (this app sets Focus instead of the camera's autofocus)
+                </CheckBox>
+                <TextBlock Name="FocusLive" Margin="5,5,5,0" FontFamily="Consolas" TextWrapping="Wrap"/>
+                <TextBlock Margin="5,5,5,0" Foreground="Gray" TextWrapping="Wrap">
+                    The lens moves step by step while the face gets sharper, then holds the sharpest position. It only
+                    searches again when the face gets 15% bigger or smaller (you moved) or 30% blurrier.
+                </TextBlock>
+            </StackPanel>
+        </GroupBox>
+
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Bottom" Margin="0,10,0,0">
             <Button Click="DefaultsBtnClick" Padding="10,3" Margin="5,0">Defaults</Button>
             <Button Click="SaveBtnClick" Padding="10,3" Margin="5,0" IsDefault="True">Save</Button>
             <Button Click="CancelBtnClick" Padding="10,3" Margin="5,0" IsCancel="True">Cancel</Button>
         </StackPanel>
-        <Grid Name="ControlsGrid">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="160"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="50"/>
-                <ColumnDefinition Width="60"/>
-            </Grid.ColumnDefinitions>
-        </Grid>
+        <Expander Header="Camera settings" IsExpanded="False">
+            <Grid Name="ControlsGrid">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="160"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="50"/>
+                    <ColumnDefinition Width="60"/>
+                </Grid.ColumnDefinitions>
+            </Grid>
+        </Expander>
     </DockPanel>
 </Window>

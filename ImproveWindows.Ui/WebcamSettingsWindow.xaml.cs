@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -22,6 +23,19 @@ internal sealed partial class WebcamSettingsWindow
 
     private WebcamPreview? _preview;
     private bool _isClosed;
+
+    // The XAML sets the slider range before the constructor has the service
+    private bool _isReady;
+
+    // Readings older than this mean the service stopped measuring
+    private static readonly TimeSpan ReadingMaxAge = TimeSpan.FromSeconds(3);
+
+    private ExposureSettings Exposure => new(
+        ExposureEnabled.IsChecked == true,
+        (int) Math.Round(ExposureTarget.Value),
+        WhiteBalanceEnabled.IsChecked == true,
+        FocusEnabled.IsChecked == true
+    );
 
     private sealed record Row(WebcamControl Control, Slider Slider, Button Minus, Button Plus, Label Value, CheckBox? Auto)
     {
@@ -51,10 +65,27 @@ internal sealed partial class WebcamSettingsWindow
             AddRow(control);
         }
 
-        UpdateEnabledStates();
+        ExposureEnabled.IsChecked = service.Exposure.Enabled;
+        WhiteBalanceEnabled.IsChecked = service.Exposure.WhiteBalance;
+        FocusEnabled.IsChecked = service.Exposure.Focus;
+        ExposureTarget.Value = service.Exposure.TargetBrightness;
+        ExposureTargetValue.Content = service.Exposure.TargetBrightness;
+        _isReady = true;
 
-        // Shows the values the camera picks itself for auto settings
-        _refreshTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RefreshCameraDrivenValues(), Dispatcher);
+        UpdateEnabledStates();
+        ShowExposureReading();
+
+        // Shows the values the camera (or the service, for exposure) picks itself, and what the service measures
+        _refreshTimer = new DispatcherTimer(
+            TimeSpan.FromMilliseconds(500),
+            DispatcherPriority.Background,
+            (_, _) =>
+            {
+                RefreshCameraDrivenValues();
+                ShowExposureReading();
+            },
+            Dispatcher
+        );
         _refreshTimer.Start();
 
         _service.BeginEditing();
@@ -77,6 +108,7 @@ internal sealed partial class WebcamSettingsWindow
                 {
                     Preview.Source = bitmap;
                     PreviewStatus.Visibility = Visibility.Collapsed;
+                    _service.SetPreviewRunning(true);
                 }
             );
 
@@ -176,6 +208,132 @@ internal sealed partial class WebcamSettingsWindow
         }
     }
 
+    private void ExposureEnabledClick(object sender, RoutedEventArgs e)
+    {
+        _service.EditExposure(Exposure);
+        UpdateEnabledStates();
+        ShowExposureReading();
+    }
+
+    private void ExposureTargetChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_isReady)
+        {
+            return;
+        }
+
+        ExposureTargetValue.Content = (int) Math.Round(ExposureTarget.Value);
+        _service.EditExposure(Exposure);
+    }
+
+    /// <summary>
+    /// The face box and numbers the service works from, so what it does can be checked against the preview.
+    /// </summary>
+    private void ShowExposureReading()
+    {
+        ExposureTargetRow.IsEnabled = ExposureEnabled.IsChecked == true;
+
+        var settings = Exposure;
+        var reading = _service.LastReading;
+        if (reading is not null && DateTime.UtcNow - reading.At > ReadingMaxAge)
+        {
+            reading = null;
+        }
+
+        const string notMeasuring = "Not measuring: waiting for an app to use the camera (the preview counts).";
+        const string off = "Off: the camera setting below is used as it is.";
+
+        WhiteBalanceLive.Text = !settings.WhiteBalance ? off
+            : reading is null ? notMeasuring
+            : DescribeWhiteBalance(reading);
+
+        FocusLive.Text = !settings.Focus ? off
+            : reading is null ? notMeasuring
+            : $"{FirstUpper(reading.FocusState)} · sharpness {reading.Measurement.Sharpness?.ToString("0.0", CultureInfo.CurrentCulture) ?? "-"} · focus {reading.Focus}";
+
+        ShowFace(settings.IsAnyEnabled ? reading?.Measurement.Face : null);
+
+        if (!settings.Enabled)
+        {
+            ExposureLive.Text = "Off: the camera settings below are used as they are.";
+        }
+        else if (reading is null)
+        {
+            ExposureLive.Text = notMeasuring;
+        }
+        else
+        {
+            var measurement = reading.Measurement;
+            var metered = ExposureController.MeteredBrightness(measurement, reading.Target);
+            var verdict = Math.Abs(reading.Target - metered) <= ExposureController.Deadband
+                ? "on target"
+                : metered > reading.Target ? "too bright, darkening" : "too dark, brightening";
+
+            if (reading.State == "no face, holding")
+            {
+                verdict = "keeping the exposure until the face is back";
+            }
+
+            var highlights = measurement.Face is null
+                ? ""
+                : $" · brightest 5% {measurement.Highlights:0} (limit {ExposureController.HighlightLimit:0})";
+
+            ExposureLive.Text =
+                $"{FirstUpper(reading.State)} · brightness {measurement.Brightness:0} (target {reading.Target}){highlights}\n"
+                + $"→ {verdict} · exposure {reading.Exposure} · gain {reading.Gain}";
+        }
+    }
+
+    private static string DescribeWhiteBalance(ExposureReading reading)
+    {
+        if (reading.Measurement.Neutral is not { } neutral || neutral.Share < WhiteBalanceController.MinNeutralShare)
+        {
+            return $"Not enough grey in the image to judge the colors · white balance {reading.WhiteBalance}K";
+        }
+
+        var ratio = neutral.BlueToRed;
+        var verdict = Math.Abs(Math.Log(ratio)) <= 0.03 ? "neutral" : ratio > 1 ? "too blue, warming" : "too orange, cooling";
+        return $"Grey areas {neutral.Share:P0} of the image · blue/red {ratio:0.00} → {verdict} · white balance {reading.WhiteBalance}K";
+    }
+
+    private void ShowFace(FaceBox? face)
+    {
+        // The preview is uniformly stretched 16:9 like the box, so the frame fills the overlay
+        if (face is null || Preview.Source is null)
+        {
+            FaceRectangle.Visibility = MeteredRectangle.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var width = FaceOverlay.ActualWidth;
+        var height = FaceOverlay.ActualHeight;
+        Place(FaceRectangle, face.X, face.Y, face.Width, face.Height);
+
+        // The metered middle of the face
+        const double inner = BrightnessMeter.FaceInnerShare;
+        Place(
+            MeteredRectangle,
+            face.X + (face.Width * (1 - inner) / 2),
+            face.Y + (face.Height * (1 - inner) / 2),
+            face.Width * inner,
+            face.Height * inner
+        );
+
+        void Place(FrameworkElement element, double x, double y, double w, double h)
+        {
+            Canvas.SetLeft(element, x * width);
+            Canvas.SetTop(element, y * height);
+            element.Width = w * width;
+            element.Height = h * height;
+            element.Visibility = Visibility.Visible;
+        }
+    }
+
+    private static string FirstUpper(string text)
+    {
+        return text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
+    }
+
     private void Apply(Row row)
     {
         var result = _camera.Set(row.Setting);
@@ -185,10 +343,16 @@ internal sealed partial class WebcamSettingsWindow
     private void UpdateEnabledStates()
     {
         var settings = _rows.Select(x => x.Setting).ToArray();
+        var driven = Exposure;
         foreach (var row in _rows)
         {
             var setting = row.Setting;
-            row.IsEnabled = !setting.Auto && !setting.IsDrivenByCamera(settings);
+            var isDrivenByService = driven.Drives(setting);
+            row.IsEnabled = !setting.Auto && !setting.IsDrivenByCamera(settings) && !isDrivenByService;
+            if (row.Auto is not null)
+            {
+                row.Auto.IsEnabled = !isDrivenByService;
+            }
         }
     }
 
@@ -234,7 +398,7 @@ internal sealed partial class WebcamSettingsWindow
 
     private void SaveBtnClick(object sender, RoutedEventArgs e)
     {
-        _service.SaveSettings(_camera.Name, _rows.Select(x => x.Setting).ToArray());
+        _service.SaveSettings(_camera.Name, _rows.Select(x => x.Setting).ToArray(), Exposure);
         Close();
     }
 

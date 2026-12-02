@@ -1,0 +1,307 @@
+using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Graphics.Imaging;
+using Windows.Media.Capture;
+using Windows.Media.Capture.Frames;
+using Windows.Media.FaceAnalysis;
+using Windows.Media.MediaProperties;
+
+namespace ImproveWindows.Ui.Webcam;
+
+/// <summary>
+/// A face found in the frame, in fractions (0-1) of the frame size.
+/// </summary>
+internal sealed record FaceBox(double X, double Y, double Width, double Height);
+
+/// <summary>
+/// Average color of the parts of the image that are nearly grey (walls, white sheets, ...), which should come out grey.
+/// </summary>
+/// <param name="Share">Fraction (0-1) of the image they cover: too little and the color isn't reliable.</param>
+internal sealed record NeutralColor(double Red, double Green, double Blue, double Share)
+{
+    /// <summary>
+    /// Above 1, the image is too blue; below, too orange.
+    /// </summary>
+    public double BlueToRed => Blue / Red;
+}
+
+/// <param name="Brightness">Average luma (0-255) of the face, or of the whole frame when there's no face.</param>
+/// <param name="Highlights">Luma that only the brightest 5% of the face goes above (shiny forehead, ...).</param>
+/// <param name="Sharpness">Contrast between neighboring pixels of the face, relative to its brightness: higher is sharper. Null without a face.</param>
+internal sealed record Measurement(double Brightness, double Highlights, FaceBox? Face, NeutralColor? Neutral, double? Sharpness);
+
+/// <summary>
+/// Measures the brightness of the face from the stream another app (Teams) already has open, in shared read-only mode,
+/// so it doesn't change the format or take the camera from that app.
+/// Faces are found with the face detector built into Windows.
+/// </summary>
+internal sealed class BrightnessMeter : IAsyncDisposable
+{
+    // Focus needs the full detail: at 640x360 the face looks about as sharp at every lens position
+    private const uint Width = 1920;
+    private const uint Height = 1080;
+
+    // The whole-frame loops only need every other pixel of every other row
+    private const int SampleStep = 2;
+
+    // Only the middle of the face box: its edges catch hair and background
+    public const double FaceInnerShare = 0.6;
+
+    private const double HighlightsPercentile = 0.95;
+
+    // Nearly grey: the channels differ by less than this share of the brightest one
+    private const double NeutralMaxChroma = 0.2;
+
+    // Too dark is noise, too bright may be clipped in a channel
+    private const int NeutralMinLuma = 50;
+    private const int NeutralMaxChannel = 245;
+
+    // Skin and hair around the face box aren't neutral
+    private const double FaceMargin = 0.3;
+
+    private readonly MediaCapture _mediaCapture;
+    private readonly MediaFrameReader _frameReader;
+    private readonly FaceDetector _faceDetector;
+    private readonly byte[] _pixels = new byte[Width * Height];
+    private readonly byte[] _colorPixels = new byte[Width * Height * 4];
+
+    private BrightnessMeter(MediaCapture mediaCapture, MediaFrameReader frameReader, FaceDetector faceDetector)
+    {
+        _mediaCapture = mediaCapture;
+        _frameReader = frameReader;
+        _faceDetector = faceDetector;
+    }
+
+    /// <summary>
+    /// Returns null if no camera's name contains <paramref name="nameMatch"/>.
+    /// </summary>
+    public static async Task<BrightnessMeter?> StartAsync(string nameMatch)
+    {
+        if (!FaceDetector.IsSupported)
+        {
+            throw new PlatformNotSupportedException("The Windows face detector isn't available");
+        }
+
+        var groups = await MediaFrameSourceGroup.FindAllAsync();
+        var group = groups.FirstOrDefault(
+            x => x.DisplayName.Contains(nameMatch, StringComparison.OrdinalIgnoreCase)
+                && x.SourceInfos.Any(s => s.SourceKind == MediaFrameSourceKind.Color)
+        );
+
+        if (group is null)
+        {
+            return null;
+        }
+
+        var faceDetector = await FaceDetector.CreateAsync();
+
+        var mediaCapture = new MediaCapture();
+        try
+        {
+            await mediaCapture.InitializeAsync(
+                new MediaCaptureInitializationSettings
+                {
+                    SourceGroup = group,
+                    SharingMode = MediaCaptureSharingMode.SharedReadOnly,
+                    // Converting and scaling on the GPU, like the preview
+                    MemoryPreference = MediaCaptureMemoryPreference.Auto,
+                    StreamingCaptureMode = StreamingCaptureMode.Video,
+                }
+            );
+
+            var source = mediaCapture.FrameSources.Values.First(x => x.Info.SourceKind == MediaFrameSourceKind.Color);
+            var frameReader = await mediaCapture.CreateFrameReaderAsync(
+                source,
+                MediaEncodingSubtypes.Bgra8,
+                new BitmapSize { Width = Width, Height = Height }
+            );
+            frameReader.AcquisitionMode = MediaFrameReaderAcquisitionMode.Realtime;
+
+            var status = await frameReader.StartAsync();
+            if (status != MediaFrameReaderStartStatus.Success)
+            {
+                frameReader.Dispose();
+                throw new InvalidOperationException($"Brightness meter failed to start: {status}");
+            }
+
+            return new BrightnessMeter(mediaCapture, frameReader, faceDetector);
+        }
+        catch
+        {
+            mediaCapture.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Measures the biggest face of the latest frame; without a face, the whole frame with the center counting 3 times as much.
+    /// Null when no frame came yet.
+    /// </summary>
+    public async Task<Measurement?> MeasureAsync()
+    {
+        using var frame = _frameReader.TryAcquireLatestFrame();
+        var videoFrame = frame?.VideoMediaFrame;
+
+        using var copiedBitmap = videoFrame is { SoftwareBitmap: null, Direct3DSurface: { } surface }
+            ? await SoftwareBitmap.CreateCopyFromSurfaceAsync(surface)
+            : null;
+        var bitmap = copiedBitmap ?? videoFrame?.SoftwareBitmap;
+
+        if (bitmap is null
+            || bitmap.BitmapPixelFormat != BitmapPixelFormat.Bgra8
+            || bitmap.PixelWidth != Width
+            || bitmap.PixelHeight != Height)
+        {
+            return null;
+        }
+
+        bitmap.CopyToBuffer(_colorPixels.AsBuffer());
+
+        // Gray8 is luma, and what the face detector works on
+        using var gray = SoftwareBitmap.Convert(bitmap, BitmapPixelFormat.Gray8);
+        gray.CopyToBuffer(_pixels.AsBuffer());
+
+        var faces = await _faceDetector.DetectFacesAsync(gray);
+        var face = faces.Count == 0 ? (BitmapBounds?) null : faces.MaxBy(x => x.FaceBox.Width * x.FaceBox.Height)!.FaceBox;
+
+        var histogram = new double[256];
+        double? sharpness = null;
+        if (face is { } box)
+        {
+            var insetX = box.Width * (1 - FaceInnerShare) / 2;
+            var insetY = box.Height * (1 - FaceInnerShare) / 2;
+            var left = (int) (box.X + insetX);
+            var top = (int) (box.Y + insetY);
+            var right = Math.Min((int) Width, (int) (box.X + box.Width - insetX));
+            var bottom = Math.Min((int) Height, (int) (box.Y + box.Height - insetY));
+            sharpness = MeasureSharpness(left, top, right, bottom);
+
+            for (var y = top; y < bottom; y++)
+            {
+                for (var x = left; x < right; x++)
+                {
+                    histogram[_pixels[(y * Width) + x]]++;
+                }
+            }
+        }
+        else
+        {
+            for (var y = 0; y < Height; y += SampleStep)
+            {
+                var isCenterRow = y >= Height / 4 && y < Height * 3 / 4;
+                for (var x = 0; x < Width; x += SampleStep)
+                {
+                    histogram[_pixels[(y * Width) + x]] += isCenterRow && x >= Width / 4 && x < Width * 3 / 4 ? 3 : 1;
+                }
+            }
+        }
+
+        var (brightness, highlights) = Summarize(histogram);
+        var faceBox = face is not { } found
+            ? null
+            : new FaceBox((double) found.X / Width, (double) found.Y / Height, (double) found.Width / Width, (double) found.Height / Height);
+
+        return new Measurement(brightness, highlights, faceBox, MeasureNeutral(face), sharpness);
+    }
+
+    /// <summary>
+    /// Average squared difference between neighboring pixels (edges of glasses, eyes, beard), divided by the squared
+    /// average brightness so a brighter image doesn't look sharper.
+    /// </summary>
+    private double? MeasureSharpness(int left, int top, int right, int bottom)
+    {
+        double sum = 0, brightness = 0;
+        var count = 0;
+        for (var y = top; y < bottom - 1; y++)
+        {
+            for (var x = left; x < right - 1; x++)
+            {
+                var i = (int) ((y * Width) + x);
+                int pixel = _pixels[i];
+                var dx = _pixels[i + 1] - pixel;
+                var dy = _pixels[i + (int) Width] - pixel;
+                sum += (dx * dx) + (dy * dy);
+                brightness += pixel;
+                count++;
+            }
+        }
+
+        if (count == 0)
+        {
+            return null;
+        }
+
+        var mean = brightness / count;
+        return sum / count / Math.Max(1, mean * mean) * 1000;
+    }
+
+    private NeutralColor? MeasureNeutral(BitmapBounds? face)
+    {
+        // The face box grown by the margin on each side
+        var (faceLeft, faceTop, faceRight, faceBottom) = face is { } box
+            ? (box.X - (box.Width * FaceMargin), box.Y - (box.Height * FaceMargin),
+                box.X + (box.Width * (1 + FaceMargin)), box.Y + (box.Height * (1 + FaceMargin)))
+            : (0.0, 0.0, 0.0, 0.0);
+
+        double red = 0, green = 0, blue = 0;
+        var count = 0;
+        for (var y = 0; y < Height; y += SampleStep)
+        {
+            for (var x = 0; x < Width; x += SampleStep)
+            {
+                if (x >= faceLeft && x < faceRight && y >= faceTop && y < faceBottom)
+                {
+                    continue;
+                }
+
+                var i = (int) ((y * Width) + x) * 4;
+                int b = _colorPixels[i], g = _colorPixels[i + 1], r = _colorPixels[i + 2];
+                var max = Math.Max(r, Math.Max(g, b));
+                var min = Math.Min(r, Math.Min(g, b));
+
+                if (max > NeutralMaxChannel || _pixels[(y * Width) + x] < NeutralMinLuma || max - min > max * NeutralMaxChroma)
+                {
+                    continue;
+                }
+
+                red += r;
+                green += g;
+                blue += b;
+                count++;
+            }
+        }
+
+        return count == 0 ? null : new NeutralColor(red / count, green / count, blue / count, (double) count * SampleStep * SampleStep / (Width * Height));
+    }
+
+    private static (double Mean, double Highlights) Summarize(double[] histogram)
+    {
+        var total = histogram.Sum();
+        if (total == 0)
+        {
+            return (0, 0);
+        }
+
+        var mean = histogram.Select((count, luma) => count * luma).Sum() / total;
+
+        var highlights = 255;
+        var below = 0.0;
+        for (var luma = 0; luma < histogram.Length; luma++)
+        {
+            below += histogram[luma];
+            if (below >= total * HighlightsPercentile)
+            {
+                highlights = luma;
+                break;
+            }
+        }
+
+        return (mean, highlights);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _frameReader.StopAsync();
+        _frameReader.Dispose();
+        _mediaCapture.Dispose();
+    }
+}

@@ -8,10 +8,13 @@ internal sealed class WebcamSettingsStore
     private static readonly JsonSerializerOptions SerializerOptions = new() { WriteIndented = true };
 
     private readonly string _filePath;
+    private readonly string _exposureFilePath;
 
-    public WebcamSettingsStore(string? filePath = null)
+    public WebcamSettingsStore(string? directory = null)
     {
-        _filePath = filePath ?? Path.Combine(AppContext.BaseDirectory, "webcam-settings.json");
+        directory ??= AppContext.BaseDirectory;
+        _filePath = Path.Combine(directory, "webcam-settings.json");
+        _exposureFilePath = Path.Combine(directory, "webcam-exposure.json");
     }
 
     public string FilePath => _filePath;
@@ -31,5 +34,22 @@ internal sealed class WebcamSettingsStore
     {
         var json = JsonSerializer.Serialize(settings, SerializerOptions);
         File.WriteAllText(_filePath, json);
+    }
+
+    public ExposureSettings LoadExposure()
+    {
+        if (!File.Exists(_exposureFilePath))
+        {
+            return ExposureSettings.Default;
+        }
+
+        var json = File.ReadAllText(_exposureFilePath);
+        return JsonSerializer.Deserialize<ExposureSettings>(json) ?? ExposureSettings.Default;
+    }
+
+    public void SaveExposure(ExposureSettings settings)
+    {
+        var json = JsonSerializer.Serialize(settings, SerializerOptions);
+        File.WriteAllText(_exposureFilePath, json);
     }
 }

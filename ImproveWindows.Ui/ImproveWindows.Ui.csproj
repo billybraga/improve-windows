@@ -8,6 +8,8 @@
         <EnableWindowsTargeting>true</EnableWindowsTargeting>
         <!-- Windows.Media.Capture for the webcam preview -->
         <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+        <!-- Media Foundation camera activity reports (Webcam\CameraActivity.cs) -->
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     </PropertyGroup>
 
     <ItemGroup>
