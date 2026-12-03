@@ -36,9 +36,10 @@ internal sealed record Measurement(double Brightness, double Highlights, FaceBox
 /// </summary>
 internal sealed class BrightnessMeter : IAsyncDisposable
 {
-    // Focus needs the full detail: at 640x360 the face looks about as sharp at every lens position
-    private const uint Width = 1920;
-    private const uint Height = 1080;
+    // Focus needs the full detail: at 640x360 the face looks about as sharp at every lens position.
+    // In shared mode the frames can only be converted from the format the other app picked, so this is only a request.
+    private const uint PreferredWidth = 1920;
+    private const uint PreferredHeight = 1080;
 
     // The whole-frame loops only need every other pixel of every other row
     private const int SampleStep = 2;
@@ -61,15 +62,25 @@ internal sealed class BrightnessMeter : IAsyncDisposable
     private readonly MediaCapture _mediaCapture;
     private readonly MediaFrameReader _frameReader;
     private readonly FaceDetector _faceDetector;
-    private readonly byte[] _pixels = new byte[Width * Height];
-    private readonly byte[] _colorPixels = new byte[Width * Height * 4];
 
-    private BrightnessMeter(MediaCapture mediaCapture, MediaFrameReader frameReader, FaceDetector faceDetector)
+    // The size of the latest frame, which depends on the format the other app streams in
+    private int Width { get; set; }
+    private int Height { get; set; }
+    private byte[] _pixels = [];
+    private byte[] _colorPixels = [];
+
+    private BrightnessMeter(MediaCapture mediaCapture, MediaFrameReader frameReader, FaceDetector faceDetector, string format)
     {
         _mediaCapture = mediaCapture;
         _frameReader = frameReader;
         _faceDetector = faceDetector;
+        Format = format;
     }
+
+    /// <summary>
+    /// What the frames are read as, for the log.
+    /// </summary>
+    public string Format { get; }
 
     /// <summary>
     /// Returns null if no camera's name contains <paramref name="nameMatch"/>.
@@ -109,21 +120,45 @@ internal sealed class BrightnessMeter : IAsyncDisposable
             );
 
             var source = mediaCapture.FrameSources.Values.First(x => x.Info.SourceKind == MediaFrameSourceKind.Color);
-            var frameReader = await mediaCapture.CreateFrameReaderAsync(
-                source,
-                MediaEncodingSubtypes.Bgra8,
-                new BitmapSize { Width = Width, Height = Height }
-            );
-            frameReader.AcquisitionMode = MediaFrameReaderAcquisitionMode.Realtime;
+            var current = source.CurrentFormat;
+            var currentDescription = $"{current.Subtype} {current.VideoFormat.Width}x{current.VideoFormat.Height}";
 
-            var status = await frameReader.StartAsync();
-            if (status != MediaFrameReaderStartStatus.Success)
+            // From best to most likely to work: what the reader converts may not be supported from the format the
+            // other app streams in (OutputFormatNotSupported), and then each frame is converted here
+            (string Subtype, BitmapSize? Size)[] attempts =
+            [
+                (MediaEncodingSubtypes.Bgra8, new BitmapSize { Width = PreferredWidth, Height = PreferredHeight }),
+                (MediaEncodingSubtypes.Bgra8, new BitmapSize { Width = current.VideoFormat.Width, Height = current.VideoFormat.Height }),
+                (MediaEncodingSubtypes.Bgra8, null),
+                (current.Subtype, null),
+            ];
+
+            var failures = new List<string>();
+            foreach (var (subtype, size) in attempts)
             {
+                var frameReader = size is { } requested
+                    ? await mediaCapture.CreateFrameReaderAsync(source, subtype, requested)
+                    : await mediaCapture.CreateFrameReaderAsync(source, subtype);
+                frameReader.AcquisitionMode = MediaFrameReaderAcquisitionMode.Realtime;
+
+                var description = size is { } s ? $"{subtype} {s.Width}x{s.Height}" : $"{subtype} native size";
+                var status = await frameReader.StartAsync();
+                if (status == MediaFrameReaderStartStatus.Success)
+                {
+                    return new BrightnessMeter(mediaCapture, frameReader, faceDetector, $"{description} from {currentDescription}");
+                }
+
                 frameReader.Dispose();
-                throw new InvalidOperationException($"Brightness meter failed to start: {status}");
+                failures.Add($"{description}: {status}");
+                if (status != MediaFrameReaderStartStatus.OutputFormatNotSupported)
+                {
+                    break;
+                }
             }
 
-            return new BrightnessMeter(mediaCapture, frameReader, faceDetector);
+            throw new InvalidOperationException(
+                $"Brightness meter failed to start from {currentDescription} ({string.Join(", ", failures)})"
+            );
         }
         catch
         {
@@ -144,14 +179,25 @@ internal sealed class BrightnessMeter : IAsyncDisposable
         using var copiedBitmap = videoFrame is { SoftwareBitmap: null, Direct3DSurface: { } surface }
             ? await SoftwareBitmap.CreateCopyFromSurfaceAsync(surface)
             : null;
-        var bitmap = copiedBitmap ?? videoFrame?.SoftwareBitmap;
+        var frameBitmap = copiedBitmap ?? videoFrame?.SoftwareBitmap;
 
-        if (bitmap is null
-            || bitmap.BitmapPixelFormat != BitmapPixelFormat.Bgra8
-            || bitmap.PixelWidth != Width
-            || bitmap.PixelHeight != Height)
+        // Null for compressed (MJPG) frames, which aren't decoded here
+        if (frameBitmap is null)
         {
             return null;
+        }
+
+        using var convertedBitmap = frameBitmap.BitmapPixelFormat == BitmapPixelFormat.Bgra8
+            ? null
+            : SoftwareBitmap.Convert(frameBitmap, BitmapPixelFormat.Bgra8);
+        var bitmap = convertedBitmap ?? frameBitmap;
+
+        if (bitmap.PixelWidth != Width || bitmap.PixelHeight != Height)
+        {
+            Width = bitmap.PixelWidth;
+            Height = bitmap.PixelHeight;
+            _pixels = new byte[Width * Height];
+            _colorPixels = new byte[Width * Height * 4];
         }
 
         bitmap.CopyToBuffer(_colorPixels.AsBuffer());
@@ -171,8 +217,8 @@ internal sealed class BrightnessMeter : IAsyncDisposable
             var insetY = box.Height * (1 - FaceInnerShare) / 2;
             var left = (int) (box.X + insetX);
             var top = (int) (box.Y + insetY);
-            var right = Math.Min((int) Width, (int) (box.X + box.Width - insetX));
-            var bottom = Math.Min((int) Height, (int) (box.Y + box.Height - insetY));
+            var right = Math.Min(Width, (int) (box.X + box.Width - insetX));
+            var bottom = Math.Min(Height, (int) (box.Y + box.Height - insetY));
             sharpness = MeasureSharpness(left, top, right, bottom);
 
             for (var y = top; y < bottom; y++)
@@ -218,7 +264,7 @@ internal sealed class BrightnessMeter : IAsyncDisposable
                 var i = (int) ((y * Width) + x);
                 int pixel = _pixels[i];
                 var dx = _pixels[i + 1] - pixel;
-                var dy = _pixels[i + (int) Width] - pixel;
+                var dy = _pixels[i + Width] - pixel;
                 sum += (dx * dx) + (dy * dy);
                 brightness += pixel;
                 count++;

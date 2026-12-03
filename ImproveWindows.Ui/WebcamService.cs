@@ -270,7 +270,7 @@ internal sealed class WebcamService : AppService
                 return;
             }
 
-            LogInfo("Image: camera in use, measuring");
+            LogInfo($"Image: camera in use, measuring {_meter.Format}");
         }
 
         var measurement = await _meter.MeasureAsync();
