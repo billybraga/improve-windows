@@ -19,6 +19,10 @@ internal sealed class WindowService : AppService
     private const float TeamsThumbnailLeftRatio = 800f / 3840;
     private const float TeamsThumbnailTopRatio = 100f / 2160;
     private const int UhdScreenWidth = 3840;
+
+    // Visible edges of the Apollo Orchestrator window outside meetings, measured on a UHD screen
+    private const float ApolloLeftRatio = 961f / UhdScreenWidth;
+    private const float ApolloRightRatio = 3436f / UhdScreenWidth;
     private static int ScreenWidth { get; set; } = 2560;
     private static int ScreenHeight { get; set; } = 1440;
     private static int FreeScreenHeight { get; set; } = 1392;
@@ -263,10 +267,18 @@ internal sealed class WindowService : AppService
                 return;
             }
 
-            // Wherever it is (maximized included), like Claude docked right; it goes back to the right half after the meeting
-            if (_meetingState == MeetingState.Window && IsApolloWindow(name, process))
+            // Wherever it is (maximized included), like Claude docked right
+            if (IsApolloWindow(name, process))
             {
-                PutWindowInQuadrant(automationElement, left: false, top: false, windowPosInsertAfter);
+                if (_meetingState == MeetingState.Window)
+                {
+                    PutWindowInQuadrant(automationElement, left: false, top: false, windowPosInsertAfter);
+                }
+                else
+                {
+                    PutApolloWindowOutsideMeetings(automationElement, windowPosInsertAfter);
+                }
+
                 return;
             }
 
@@ -677,6 +689,25 @@ internal sealed class WindowService : AppService
     private static int GetPosX(bool left)
     {
         return (left ? 0 : (ScreenWidth / 2)) - WindowPadding;
+    }
+
+    /// <summary>
+    /// Full height, from about a quarter of the screen to near its right edge.
+    /// </summary>
+    private void PutApolloWindowOutsideMeetings(AutomationElement automationElement, WindowPosInsertAfter insertAfter)
+    {
+        var visibleLeft = (int) Math.Round(ScreenWidth * ApolloLeftRatio);
+        var visibleRight = (int) Math.Round(ScreenWidth * ApolloRightRatio);
+
+        RestoreWindow(
+            automationElement,
+            "Apollo outside meetings",
+            x: visibleLeft - WindowPadding,
+            y: 0,
+            width: visibleRight - visibleLeft + (WindowPadding * 2),
+            height: FullWindowHeight,
+            insertAfter
+        );
     }
 
     private void PutWindowInHorizontalHalf(AutomationElement automationElement, bool top, WindowPosInsertAfter insertAfter, bool loose = false)
