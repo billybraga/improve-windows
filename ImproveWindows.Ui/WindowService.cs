@@ -48,6 +48,7 @@ internal sealed class WindowService : AppService
     private AutomationElement? _teamsMainWindow;
     private readonly object _lock = new();
     private AutomationElement.AutomationElementInformation? _movingWindow;
+    private AutomationElement? _firstApolloWindow;
     private readonly IReadOnlyCollection<(string PartialName, Func<AutomationElement, CancellationToken, Task> Update)> _knownWindows;
 
     private enum MeetingState
@@ -204,6 +205,7 @@ internal sealed class WindowService : AppService
             _layoutDuringMeetingTask = null;
             _meetingState = MeetingState.None;
             _teamsMainWindow = null;
+            _firstApolloWindow = null;
             _meetingWindowShareActive = false;
             _teamsMeeting = null;
         }
@@ -270,6 +272,12 @@ internal sealed class WindowService : AppService
             // Wherever it is (maximized included), like Claude docked right
             if (IsApolloWindow(name, process))
             {
+                if (!ClaimFirstApolloWindow(automationElement))
+                {
+                    LogInfo($"Skipped Apollo window that isn't the first one: {name}");
+                    return;
+                }
+
                 if (_meetingState == MeetingState.Window)
                 {
                     PutWindowInQuadrant(automationElement, left: false, top: false, windowPosInsertAfter);
@@ -373,6 +381,26 @@ internal sealed class WindowService : AppService
     {
         return name.StartsWith("Apollo Orchestrator", StringComparison.Ordinal)
             && (process.Equals("chrome", StringComparison.OrdinalIgnoreCase) || process.Equals("msedge", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Only the first Apollo window is laid out, the next ones stay where the user puts them.
+    /// The first one hands over its place once closed.
+    /// </summary>
+    private bool ClaimFirstApolloWindow(AutomationElement automationElement)
+    {
+        lock (_lock)
+        {
+            if (_firstApolloWindow is { } first
+                && first.Current.NativeWindowHandle != automationElement.Current.NativeWindowHandle
+                && IsAlive(first))
+            {
+                return false;
+            }
+
+            _firstApolloWindow = automationElement;
+            return true;
+        }
     }
 
     /// <summary>
