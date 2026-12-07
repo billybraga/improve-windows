@@ -175,24 +175,41 @@ internal sealed class BrightnessMeter : IAsyncDisposable
     }
 
     /// <summary>
+    /// Why the last <see cref="MeasureAsync"/> returned null, for the status.
+    /// </summary>
+    public string? WaitingReason { get; private set; }
+
+    /// <summary>
     /// Measures the biggest face of the latest frame; without a face, the whole frame with the center counting 3 times as much.
-    /// Null when no frame came yet.
+    /// Null when there's no frame to measure yet, see <see cref="WaitingReason"/>.
     /// </summary>
     public async Task<Measurement?> MeasureAsync()
     {
         using var frame = _frameReader.TryAcquireLatestFrame();
-        var videoFrame = frame?.VideoMediaFrame;
+        if (frame is null)
+        {
+            WaitingReason = "no frame yet";
+            return null;
+        }
 
+        var videoFrame = frame.VideoMediaFrame;
         using var copiedBitmap = videoFrame is { SoftwareBitmap: null, Direct3DSurface: { } surface }
             ? await SoftwareBitmap.CreateCopyFromSurfaceAsync(surface)
             : null;
-        var frameBitmap = copiedBitmap ?? videoFrame?.SoftwareBitmap;
 
-        // Null for compressed (MJPG) frames, which aren't decoded here
+        // Compressed (MJPG) frames, when the other app streams in that format, come as a plain buffer
+        using var decodedBitmap = copiedBitmap is null && videoFrame?.SoftwareBitmap is null && frame.BufferMediaFrame?.Buffer is { Length: > 0 } buffer
+            ? await MjpegDecoder.DecodeAsync(buffer.ToArray())
+            : null;
+        var frameBitmap = copiedBitmap ?? decodedBitmap ?? videoFrame?.SoftwareBitmap;
+
         if (frameBitmap is null)
         {
+            WaitingReason = $"{frame.Format.Subtype} frames without an image";
             return null;
         }
+
+        WaitingReason = null;
 
         using var convertedBitmap = frameBitmap.BitmapPixelFormat == BitmapPixelFormat.Bgra8
             ? null

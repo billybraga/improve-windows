@@ -284,7 +284,7 @@ internal sealed class WebcamService : AppService
         if (measurement is null)
         {
             LastReading = null;
-            SetExposureStatus("image: waiting for frames");
+            SetExposureStatus($"image: waiting for frames ({_meter.WaitingReason})");
             return;
         }
 
