@@ -27,7 +27,12 @@ internal sealed record NeutralColor(double Red, double Green, double Blue, doubl
 /// <param name="Brightness">Average luma (0-255) of the face, or of the whole frame when there's no face.</param>
 /// <param name="Highlights">Luma that only the brightest 5% of the face goes above (shiny forehead, ...).</param>
 /// <param name="Sharpness">Contrast between neighboring pixels of the face, relative to its brightness: higher is sharper. Null without a face.</param>
-internal sealed record Measurement(double Brightness, double Highlights, FaceBox? Face, NeutralColor? Neutral, double? Sharpness);
+/// <param name="Tones">Black and white points of the whole frame.</param>
+internal sealed record Measurement(double Brightness, double Highlights, FaceBox? Face, NeutralColor? Neutral, double? Sharpness, FrameTones Tones);
+
+/// <param name="Shadows">Luma (0-255) that only the darkest 2% of the frame stays below: well above 0 and blacks look washed out grey.</param>
+/// <param name="Highlights">Luma that only the brightest 2% of the frame goes above: at 255 and highlights are clipped.</param>
+internal sealed record FrameTones(double Shadows, double Highlights);
 
 /// <summary>
 /// Measures the brightness of the face from the stream another app (Teams) already has open, in shared read-only mode,
@@ -48,6 +53,8 @@ internal sealed class BrightnessMeter : IAsyncDisposable
     public const double FaceInnerShare = 0.6;
 
     private const double HighlightsPercentile = 0.95;
+    private const double FrameShadowsPercentile = 0.02;
+    private const double FrameHighlightsPercentile = 0.98;
 
     // Nearly grey: the channels differ by less than this share of the brightest one
     private const double NeutralMaxChroma = 0.2;
@@ -246,7 +253,7 @@ internal sealed class BrightnessMeter : IAsyncDisposable
             ? null
             : new FaceBox((double) found.X / Width, (double) found.Y / Height, (double) found.Width / Width, (double) found.Height / Height);
 
-        return new Measurement(brightness, highlights, faceBox, MeasureNeutral(face), sharpness);
+        return new Measurement(brightness, highlights, faceBox, MeasureNeutral(face), sharpness, MeasureTones());
     }
 
     /// <summary>
@@ -278,6 +285,20 @@ internal sealed class BrightnessMeter : IAsyncDisposable
 
         var mean = brightness / count;
         return sum / count / Math.Max(1, mean * mean) * 1000;
+    }
+
+    private FrameTones MeasureTones()
+    {
+        var histogram = new double[256];
+        for (var y = 0; y < Height; y += SampleStep)
+        {
+            for (var x = 0; x < Width; x += SampleStep)
+            {
+                histogram[_pixels[(y * Width) + x]]++;
+            }
+        }
+
+        return new FrameTones(Percentile(histogram, FrameShadowsPercentile), Percentile(histogram, FrameHighlightsPercentile));
     }
 
     private NeutralColor? MeasureNeutral(BitmapBounds? face)
@@ -328,20 +349,26 @@ internal sealed class BrightnessMeter : IAsyncDisposable
         }
 
         var mean = histogram.Select((count, luma) => count * luma).Sum() / total;
+        return (mean, Percentile(histogram, HighlightsPercentile));
+    }
 
-        var highlights = 255;
+    /// <summary>
+    /// The luma that this share of the pixels stays at or below.
+    /// </summary>
+    private static int Percentile(double[] histogram, double share)
+    {
+        var total = histogram.Sum();
         var below = 0.0;
         for (var luma = 0; luma < histogram.Length; luma++)
         {
             below += histogram[luma];
-            if (below >= total * HighlightsPercentile)
+            if (below >= total * share)
             {
-                highlights = luma;
-                break;
+                return luma;
             }
         }
 
-        return (mean, highlights);
+        return histogram.Length - 1;
     }
 
     public async ValueTask DisposeAsync()

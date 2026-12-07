@@ -3,7 +3,7 @@ namespace ImproveWindows.Ui.Webcam;
 /// <summary>
 /// What the webcam service drives itself from the image instead of using fixed camera settings.
 /// </summary>
-/// <param name="Enabled">Exposure and Gain, to keep the face at <paramref name="TargetBrightness"/> (0-255) without blowing out its highlights.</param>
+/// <param name="Enabled">Exposure, Gain, Brightness and Contrast, to keep the face at <paramref name="TargetBrightness"/> (0-255) without blowing out its highlights.</param>
 /// <param name="WhiteBalance">White balance, so the nearly grey parts of the image come out grey.</param>
 /// <param name="Focus">Focus, on the face.</param>
 internal sealed record ExposureSettings(bool Enabled, int TargetBrightness, bool WhiteBalance = false, bool Focus = false)
@@ -19,7 +19,7 @@ internal sealed record ExposureSettings(bool Enabled, int TargetBrightness, bool
     {
         return setting.Property switch
         {
-            "Exposure" or "Gain" => Enabled,
+            "Exposure" or "Gain" or "Brightness" or "Contrast" => Enabled,
             "WhiteBalance" => WhiteBalance,
             "Focus" => Focus,
             _ => false,
@@ -35,6 +35,8 @@ internal sealed record ExposureReading(
     int Target,
     int Exposure,
     int Gain,
+    int Brightness,
+    int Contrast,
     string State,
     int? WhiteBalance,
     int? Focus,

@@ -46,6 +46,9 @@ internal sealed class WebcamService : AppService
     private DateTime _lastFaceAt = DateTime.MinValue;
     private int _ticks;
 
+    // Reset when face exposure turns off, so turning it on (or starting the app with it on) starts from good values
+    private bool _startingTonesWritten;
+
     /// <summary>
     /// The exposure settings in effect: while the settings window is open, the ones being edited, live.
     /// </summary>
@@ -231,6 +234,10 @@ internal sealed class WebcamService : AppService
                 try
                 {
                     var settings = Exposure;
+                    if (!settings.Enabled)
+                    {
+                        _startingTonesWritten = false;
+                    }
 
                     // The settings window's preview is this app's own stream, so it's told directly
                     if (!settings.IsAnyEnabled || !(_isPreviewRunning || activity.IsUsedByOtherApp))
@@ -289,9 +296,9 @@ internal sealed class WebcamService : AppService
 
         // Exposure and white balance wait while the lens searches, so the sharpness only changes with the focus
         var focus = settings.Focus ? AdjustFocus(measurement, controls) : null;
-        var (state, exposure, gain) = settings.Enabled && !_focus.IsBusy
+        var (state, exposure, gain, brightness, contrast) = settings.Enabled && !_focus.IsBusy
             ? AdjustExposure(measurement, settings.TargetBrightness, controls)
-            : ("exposure off", Value(controls, "Exposure"), Value(controls, "Gain"));
+            : ("exposure off", Value(controls, "Exposure"), Value(controls, "Gain"), Value(controls, "Brightness"), Value(controls, "Contrast"));
         var whiteBalance = settings.WhiteBalance && !_focus.IsBusy ? AdjustWhiteBalance(measurement, controls) : null;
 
         LastReading = new ExposureReading(
@@ -299,6 +306,8 @@ internal sealed class WebcamService : AppService
             settings.TargetBrightness,
             exposure,
             gain,
+            brightness,
+            contrast,
             state,
             whiteBalance,
             focus,
@@ -309,7 +318,7 @@ internal sealed class WebcamService : AppService
         var parts = new List<string>();
         if (settings.Enabled)
         {
-            parts.Add($"{state}: brightness {ExposureController.MeteredBrightness(measurement, settings.TargetBrightness):0}/{settings.TargetBrightness}, exposure {exposure}, gain {gain}");
+            parts.Add($"{state}: brightness {ExposureController.MeteredBrightness(measurement, settings.TargetBrightness):0}/{settings.TargetBrightness}, exposure {exposure}, gain {gain}, brightness {brightness}, contrast {contrast}");
         }
 
         if (whiteBalance is not null)
@@ -330,18 +339,114 @@ internal sealed class WebcamService : AppService
         }
     }
 
-    /// <returns>The state shown, and the exposure and gain now set.</returns>
-    private (string State, int Exposure, int Gain) AdjustExposure(Measurement measurement, int target, Dictionary<string, WebcamControl> controls)
+    /// <returns>The state shown, and the exposure, gain, brightness and contrast now set.</returns>
+    private (string State, int Exposure, int Gain, int Brightness, int Contrast) AdjustExposure(
+        Measurement measurement,
+        int target,
+        Dictionary<string, WebcamControl> controls
+    )
     {
         if (!controls.TryGetValue("Exposure", out var exposure) || !controls.TryGetValue("Gain", out var gain))
         {
-            return ("no exposure or gain control", 0, 0);
+            return ("no exposure or gain control", 0, 0, Value(controls, "Brightness"), Value(controls, "Contrast"));
         }
+
+        if (!_startingTonesWritten)
+        {
+            _startingTonesWritten = true;
+            var starting = WriteStartingTones(controls);
+            if (starting.Length > 0)
+            {
+                LogInfo($"Image: starting from {string.Join(", ", starting)}");
+
+                // This frame was measured before, the next one shows the new values
+                return ("starting", exposure.Setting.Value, gain.Setting.Value, Value(controls, "Brightness"), Value(controls, "Contrast"));
+            }
+        }
+
+        var (state, exposureValue, gainValue) = AdjustExposureAndGain(measurement, target, exposure, gain, out var isHolding);
+        var changed = exposureValue != exposure.Setting.Value || gainValue != gain.Setting.Value;
+
+        var brightnessValue = Value(controls, "Brightness");
+        if (controls.TryGetValue("Brightness", out var brightness))
+        {
+            var error = isHolding ? (double?) null : target - ExposureController.MeteredBrightness(measurement, target);
+            var next = ToneController.NextBrightness(error, brightness, exposure, exposureValue, gain, gainValue);
+            if (next is null && brightness.Setting.Auto)
+            {
+                next = brightness.Setting.Value;
+            }
+
+            if (next is { } value)
+            {
+                Write(brightness, value);
+                brightnessValue = value;
+                changed = true;
+            }
+        }
+
+        // One change at a time: contrast also moves the face's brightness, which Exposure and Gain then follow
+        var contrastValue = Value(controls, "Contrast");
+        if (controls.TryGetValue("Contrast", out var contrast))
+        {
+            var next = changed || isHolding ? null : ToneController.NextContrast(measurement.Tones, contrast);
+            if (next is null && contrast.Setting.Auto)
+            {
+                next = contrast.Setting.Value;
+            }
+
+            if (next is { } value)
+            {
+                Write(contrast, value);
+                contrastValue = value;
+            }
+        }
+
+        return (state, exposureValue, gainValue, brightnessValue, contrastValue);
+    }
+
+    /// <summary>
+    /// Writes the starting Brightness and Contrast where they differ, and updates <paramref name="controls"/> to match.
+    /// </summary>
+    /// <returns>What was written, for the log.</returns>
+    private string[] WriteStartingTones(Dictionary<string, WebcamControl> controls)
+    {
+        var written = new List<string>();
+        foreach (var (property, value) in new[] { ("Brightness", ToneController.StartingBrightness), ("Contrast", ToneController.StartingContrast) })
+        {
+            if (!controls.TryGetValue(property, out var control))
+            {
+                continue;
+            }
+
+            var clamped = Math.Clamp(value, control.Min, control.Max);
+            if (control.Setting.Value == clamped && !control.Setting.Auto)
+            {
+                continue;
+            }
+
+            Write(control, clamped);
+            controls[property] = control with { Setting = control.Setting with { Value = clamped, Auto = false } };
+            written.Add($"{property} {control.Setting.Value} → {clamped}");
+        }
+
+        return written.ToArray();
+    }
+
+    /// <returns>The state shown, and the exposure and gain now set.</returns>
+    private (string State, int Exposure, int Gain) AdjustExposureAndGain(
+        Measurement measurement,
+        int target,
+        WebcamControl exposure,
+        WebcamControl gain,
+        out bool isHolding
+    )
+    {
 
         var brightness = ExposureController.MeteredBrightness(measurement, target);
 
         // Looking away or leaning out of frame for a moment shouldn't change the exposure for the room
-        var isHolding = measurement.Face is null && DateTime.UtcNow - _lastFaceAt < NoFaceHold;
+        isHolding = measurement.Face is null && DateTime.UtcNow - _lastFaceAt < NoFaceHold;
         var state = measurement.Face is not null ? "face" : isHolding ? "no face, holding" : "no face, whole frame";
 
         var next = isHolding ? null : ExposureController.Next(brightness, target, exposure, gain);

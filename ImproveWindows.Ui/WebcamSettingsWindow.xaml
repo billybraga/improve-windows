@@ -27,7 +27,7 @@
         <GroupBox Header="Image from my face" DockPanel.Dock="Top" Margin="0,0,0,10" Padding="5">
             <StackPanel>
                 <CheckBox Name="ExposureEnabled" Margin="0,0,0,5" Click="ExposureEnabledClick">
-                    Expose for my face (this app sets Exposure and Gain instead of the camera's auto exposure)
+                    Expose for my face (this app sets Exposure, Gain, Brightness and Contrast instead of the camera's auto exposure)
                 </CheckBox>
                 <Grid Name="ExposureTargetRow">
                     <Grid.ColumnDefinitions>
@@ -50,7 +50,9 @@
                     While an app (Teams, this window's preview, …) uses the camera, the face is found once a second and the
                     middle of it (dashed box) is metered: Exposure goes up or down until the face's average brightness reaches
                     the target, without its brightest 5% (shine) going above 225. Gain only fills between exposure steps.
-                    Without a face for 10 s, the whole image is metered instead.
+                    Without a face for 10 s, the whole image is metered instead. Brightness goes back to the camera's
+                    default (above it, blacks turn grey) and only moves once Exposure and Gain run out. Contrast goes up
+                    from its default until the darkest 2% of the image is nearly black, without clipping the brightest 2%.
                 </TextBlock>
 
                 <CheckBox Name="WhiteBalanceEnabled" Margin="0,12,0,0" Click="ExposureEnabledClick">
@@ -78,7 +80,7 @@
             <Button Click="SaveBtnClick" Padding="10,3" Margin="5,0" IsDefault="True">Save</Button>
             <Button Click="CancelBtnClick" Padding="10,3" Margin="5,0" IsCancel="True">Cancel</Button>
         </StackPanel>
-        <Expander Header="Camera settings" IsExpanded="False">
+        <Expander Header="Camera settings" IsExpanded="True">
             <Grid Name="ControlsGrid">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="160"/>
