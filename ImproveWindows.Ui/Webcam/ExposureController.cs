@@ -1,9 +1,10 @@
 namespace ImproveWindows.Ui.Webcam;
 
 /// <summary>
-/// One step of a simple auto exposure: Exposure (log2 seconds, each step doubles the light) is the coarse control and
-/// Gain the fine one. Longer exposure is preferred over gain (less noise), but never longer than what keeps 30 fps:
-/// gain above about two stops is traded for exposure steps, darker or not.
+/// The settings that bring the face to the target in one step, from how far off it is and what the
+/// <see cref="ExposureMap"/> learned, instead of nudging the gain a little every second.
+/// The light wanted is then split between Exposure (log2 seconds, each step doubles the light) and Gain: longer exposure
+/// is preferred over gain (less noise), but never longer than what keeps 30 fps.
 /// </summary>
 internal static class ExposureController
 {
@@ -13,19 +14,28 @@ internal static class ExposureController
     // -5 is 1/32 s: anything longer makes the camera drop below 30 fps
     private const int LongestExposureAt30Fps = -5;
 
-    // Gain is roughly logarithmic: the C615 doubles the brightness every ~34 of its 0-255, so about 8 stops over the range
-    private const double GainStopsInRange = 8;
-
     // Above this many stops of gain, one stop is traded for a longer exposure (less noise, same brightness).
     // Well above the one stop left after a shorter exposure, so the two trades don't undo each other even if the gain curve is off.
     private const double GainStopsBeforeLongerExposure = 1.75;
 
-    // Gain units per brightness unit off target, as a share of the gain range
-    private const double GainPerBrightness = 0.4 / 255;
-    private const double MaxGainStepShare = 0.1;
-
     // When the brightest 5% of the face goes above this, it looks overexposed (shine, washed out skin)
     public const double HighlightLimit = 225;
+
+    // Short of the full correction, so a response learned a bit low doesn't overshoot and swing back
+    private const double Damping = 0.85;
+
+    // Near black or white the brightness no longer says how far off it is, only in which direction
+    private const double MinMeasurable = 20;
+    private const double MaxMeasurable = 235;
+
+    // At most this much in one step: a frame taken before the last change shouldn't send the exposure across the range
+    private const double MaxJumpStops = 4;
+
+    // Clipped without a map, how far to go is unknown: far enough to cross the range in a few steps
+    private const double ClippedStepStops = 3;
+
+    // Without a face, the map's settings aren't worth changing for less than this (the frame's own noise)
+    private const double MapDeadbandStops = 0.4;
 
     /// <summary>
     /// The brightness to compare with the target: the face's average, but raised when its highlights would blow out,
@@ -40,50 +50,83 @@ internal static class ExposureController
     }
 
     /// <summary>
+    /// Whether the brightness says how far off it is, not only in which direction.
+    /// </summary>
+    public static bool IsMeasurable(double brightness)
+    {
+        return brightness is >= MinMeasurable and <= MaxMeasurable;
+    }
+
+    /// <summary>
     /// Returns the exposure and gain to write, or null when the current ones are fine.
     /// </summary>
-    public static (int Exposure, int Gain)? Next(double brightness, int target, WebcamControl exposure, WebcamControl gain)
+    /// <param name="brightness">The metered brightness.</param>
+    /// <param name="predicted">The stops the map expects to put the face on target in this scene, null before it learned any.</param>
+    public static ExposureStep? Next(double brightness, int target, ExposureMap map, double? predicted, WebcamControl exposure, WebcamControl gain)
     {
         var error = target - brightness;
-        var exposureValue = exposure.Setting.Value;
-        var gainValue = gain.Setting.Value;
-        var gainRange = gain.Max - gain.Min;
-        var gainPerStop = gainRange / GainStopsInRange;
-        var longestExposure = LongestExposure(exposure);
+        var stops = ExposureMap.Stops(exposure.Setting.Value, gain.Setting.Value, gain);
 
-        // On target or too dark with gain doing the work a longer exposure could: double the exposure and take one stop
-        // of gain off, keeping about the same brightness. Also on target, or the exposure stays at its shortest after
-        // the face got darker once, with a noisy gain making up for it.
-        if (error >= -Deadband
-            && gainValue - gain.Min >= gainPerStop * GainStopsBeforeLongerExposure
-            && exposureValue + exposure.Step <= longestExposure)
+        double wanted;
+        var how = "measured";
+        if (Math.Abs(error) <= Deadband)
         {
-            return (exposureValue + exposure.Step, SnapGain(gainValue - gainPerStop, gain));
+            // On target: only trading gain for exposure when the gain does too much of the work
+            wanted = stops;
+            how = "rebalancing";
+        }
+        else
+        {
+            wanted = stops + (map.StopsToTarget(brightness, target) * Damping);
+
+            // Clipped, the measurement underestimates how far to go: the map may know better, otherwise a big step
+            if (!IsMeasurable(brightness))
+            {
+                var atLeast = stops + (Math.Sign(error) * ClippedStepStops);
+                wanted = error > 0 ? Math.Max(wanted, atLeast) : Math.Min(wanted, atLeast);
+
+                if (predicted is { } fromMap
+                    && Math.Sign(fromMap - stops) == Math.Sign(error)
+                    && Math.Abs(fromMap - stops) > Math.Abs(wanted - stops))
+                {
+                    wanted = fromMap;
+                    how = "map";
+                }
+            }
+
+            wanted = Math.Clamp(wanted, stops - MaxJumpStops, stops + MaxJumpStops);
         }
 
-        if (Math.Abs(error) <= Deadband)
+        var (exposureValue, gainValue) = Split(wanted, exposure, gain);
+
+        // A correction smaller than the gain resolution still moves by one step
+        if (Math.Abs(error) > Deadband && exposureValue == exposure.Setting.Value && gainValue == gain.Setting.Value)
+        {
+            gainValue = Math.Clamp(gainValue + (Math.Sign(error) * Math.Max(1, gain.Step)), gain.Min, gain.Max);
+        }
+
+        // At the end of both ranges there's nothing left to do
+        return exposureValue == exposure.Setting.Value && gainValue == gain.Setting.Value
+            ? null
+            : new ExposureStep(exposureValue, gainValue, how);
+    }
+
+    /// <summary>
+    /// Without a face to measure, goes to what the map learned puts the face on target in a scene this bright, so the face
+    /// comes out right (and can be found) when it shows up. Null when it's already close or nothing was learned.
+    /// </summary>
+    public static ExposureStep? FromMap(double? predicted, WebcamControl exposure, WebcamControl gain)
+    {
+        var stops = ExposureMap.Stops(exposure.Setting.Value, gain.Setting.Value, gain);
+        if (predicted is not { } wanted || Math.Abs(wanted - stops) < MapDeadbandStops)
         {
             return null;
         }
 
-        // Too bright with no gain left to remove: halve the exposure, gain then catches up
-        if (error < 0 && gainValue <= gain.Min && exposureValue - exposure.Step >= exposure.Min)
-        {
-            return (exposureValue - exposure.Step, gainValue);
-        }
-
-        var maxStep = Math.Max(gain.Step, gainRange * MaxGainStepShare);
-        var step = Math.Clamp(error * gainRange * GainPerBrightness, -maxStep, maxStep);
-        var newGain = SnapGain(gainValue + step, gain);
-
-        // Also covers a step smaller than the gain resolution
-        if (newGain == gainValue)
-        {
-            newGain = Math.Clamp(gainValue + (Math.Sign(error) * gain.Step), gain.Min, gain.Max);
-        }
-
-        // At the end of both ranges there's nothing left to do
-        return newGain == gainValue ? null : (exposureValue, newGain);
+        var (exposureValue, gainValue) = Split(Math.Clamp(wanted, stops - MaxJumpStops, stops + MaxJumpStops), exposure, gain);
+        return exposureValue == exposure.Setting.Value && gainValue == gain.Setting.Value
+            ? null
+            : new ExposureStep(exposureValue, gainValue, "map");
     }
 
     /// <summary>
@@ -94,10 +137,45 @@ internal static class ExposureController
         return Math.Min(exposure.Max, LongestExposureAt30Fps);
     }
 
+    /// <summary>
+    /// The exposure and gain that let in <paramref name="stops"/>: the current exposure while the gain can make up for it
+    /// without too much noise (so the exposure doesn't flip back and forth), otherwise the longest one that needs no
+    /// more than a stop of gain.
+    /// </summary>
+    public static (int Exposure, int Gain) Split(double stops, WebcamControl exposure, WebcamControl gain)
+    {
+        var longest = LongestExposure(exposure);
+        var current = exposure.Setting.Value;
+        var gainStops = stops - current;
+
+        var keepsCurrent = current >= exposure.Min
+            && current <= longest
+            && (gainStops is >= 0 and <= GainStopsBeforeLongerExposure
+                || (current == longest && gainStops >= 0)
+                || (current == exposure.Min && gainStops < 0));
+
+        int exposureValue;
+        if (keepsCurrent)
+        {
+            exposureValue = current;
+        }
+        else
+        {
+            var step = Math.Max(1, exposure.Step);
+            exposureValue = Math.Clamp(exposure.Min + ((int) Math.Floor((stops - exposure.Min) / step) * step), exposure.Min, longest);
+        }
+
+        var gainValue = gain.Min + ((stops - exposureValue) / ExposureMap.GainStopsInRange * (gain.Max - gain.Min));
+        return (exposureValue, SnapGain(gainValue, gain));
+    }
+
     private static int SnapGain(double value, WebcamControl gain)
     {
         var step = Math.Max(1, gain.Step);
-        var snapped = gain.Min + ((int) Math.Round((value - gain.Min) / step) * step);
+        var snapped = gain.Min + ((int) Math.Round((Math.Clamp(value, gain.Min, gain.Max) - gain.Min) / step) * step);
         return Math.Clamp(snapped, gain.Min, gain.Max);
     }
 }
+
+/// <param name="How">What the step comes from, for the status: measured, map or rebalancing.</param>
+internal readonly record struct ExposureStep(int Exposure, int Gain, string How);

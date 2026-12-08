@@ -41,5 +41,6 @@ internal sealed record ExposureReading(
     int? WhiteBalance,
     int? Focus,
     string FocusState,
+    string Map,
     DateTime At
 );

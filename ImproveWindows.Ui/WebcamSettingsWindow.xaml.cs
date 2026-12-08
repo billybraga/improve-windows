@@ -282,7 +282,8 @@ internal sealed partial class WebcamSettingsWindow
                 $"{FirstUpper(reading.State)} · brightness {measurement.Brightness:0} (target {reading.Target}){highlights}\n"
                 + $"→ {verdict} · exposure {reading.Exposure} · gain {reading.Gain}\n"
                 + $"Image · darkest 2% {measurement.Tones.Shadows:0} · brightest 2% {measurement.Tones.Highlights:0}"
-                + $" → brightness {reading.Brightness} · contrast {reading.Contrast}";
+                + $" → brightness {reading.Brightness} · contrast {reading.Contrast}\n"
+                + $"Map · {reading.Map}";
         }
     }
 

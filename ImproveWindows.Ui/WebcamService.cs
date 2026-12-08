@@ -1,3 +1,4 @@
+using System.IO;
 using ImproveWindows.Core.Services;
 using ImproveWindows.Ui.Webcam;
 using Microsoft.Win32;
@@ -21,6 +22,12 @@ internal sealed class WebcamService : AppService
     // Long enough for a written exposure to show in the next measured frame
     private static readonly TimeSpan ExposureInterval = TimeSpan.FromSeconds(1);
     private const int ExposureLogEvery = 60;
+
+    // Right after a jump, the next step comes as soon as the camera shows it, so a big change settles in a second or two
+    private static readonly TimeSpan SettlingInterval = TimeSpan.FromMilliseconds(500);
+    private const double SettlingStops = 0.25;
+
+    private static readonly TimeSpan MapSaveInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan NoFaceHold = TimeSpan.FromSeconds(10);
 
     // Long enough for the lens to move and a frame to come at the new position
@@ -46,6 +53,17 @@ internal sealed class WebcamService : AppService
     private DateTime _lastFaceAt = DateTime.MinValue;
     private int _ticks;
 
+    // What the exposure learned about the camera and the room, kept between runs
+    private ExposureMap _map = new();
+    private DateTime _mapSavedAt = DateTime.UtcNow;
+    private string _mapState = "";
+
+    // Set when the last step moved the light enough to look again soon
+    private bool _isExposureSettling;
+
+    // The face's brightness and the light just before the last step, to learn the camera's response from its result
+    private (double Stops, double Brightness)? _beforeStep;
+
     // Reset when face exposure turns off, so turning it on (or starting the app with it on) starts from good values
     private bool _startingTonesWritten;
 
@@ -65,6 +83,7 @@ internal sealed class WebcamService : AppService
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
         _exposure = _store.LoadExposure();
+        _map = _store.LoadExposureMap();
         // Off the UI thread: frames are copied and averaged every second
         var exposureTask = Task.Run(() => RunExposureAsync(cancellationToken), cancellationToken);
 
@@ -75,6 +94,13 @@ internal sealed class WebcamService : AppService
                 try
                 {
                     await Task.Run(EnsureSettings, cancellationToken);
+                }
+                // ERROR_OPERATION_ABORTED: the camera was resetting (often right after an app released it), try again soon
+                catch (System.Runtime.InteropServices.COMException e) when (e.HResult == unchecked((int) 0x800703E3))
+                {
+                    LogInfo("Camera busy resetting, checking again in a few seconds");
+                    await Task.Delay(DelayAfterSystemEvent, cancellationToken);
+                    continue;
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -229,7 +255,10 @@ internal sealed class WebcamService : AppService
             while (!cancellationToken.IsCancellationRequested)
             {
                 // Faster while focusing: each lens position needs a frame
-                await Task.Delay(_focus.IsBusy ? FocusInterval : ExposureInterval, cancellationToken);
+                await Task.Delay(
+                    _focus.IsBusy ? FocusInterval : _isExposureSettling ? SettlingInterval : ExposureInterval,
+                    cancellationToken
+                );
 
                 try
                 {
@@ -312,6 +341,7 @@ internal sealed class WebcamService : AppService
             whiteBalance,
             focus,
             settings.Focus ? _focus.State : "focus off",
+            settings.Enabled ? _mapState : "",
             DateTime.UtcNow
         );
 
@@ -337,6 +367,8 @@ internal sealed class WebcamService : AppService
         {
             LogInfo($"Image: {string.Join(", ", parts)}");
         }
+
+        SaveMap();
     }
 
     /// <returns>The state shown, and the exposure, gain, brightness and contrast now set.</returns>
@@ -351,6 +383,7 @@ internal sealed class WebcamService : AppService
             return ("no exposure or gain control", 0, 0, Value(controls, "Brightness"), Value(controls, "Contrast"));
         }
 
+        var isStarting = false;
         if (!_startingTonesWritten)
         {
             _startingTonesWritten = true;
@@ -358,13 +391,17 @@ internal sealed class WebcamService : AppService
             if (starting.Length > 0)
             {
                 LogInfo($"Image: starting from {string.Join(", ", starting)}");
-
-                // This frame was measured before, the next one shows the new values
-                return ("starting", exposure.Setting.Value, gain.Setting.Value, Value(controls, "Brightness"), Value(controls, "Contrast"));
+                isStarting = true;
             }
         }
 
-        var (state, exposureValue, gainValue) = AdjustExposureAndGain(measurement, target, exposure, gain, out var isHolding);
+        var (state, exposureValue, gainValue) = AdjustExposureAndGain(measurement, target, exposure, gain, isStarting, out var isHolding);
+
+        // This frame was measured before the new tones, the next one shows them
+        if (isStarting)
+        {
+            return ("starting", exposureValue, gainValue, Value(controls, "Brightness"), Value(controls, "Contrast"));
+        }
         var changed = exposureValue != exposure.Setting.Value || gainValue != gain.Setting.Value;
 
         var brightnessValue = Value(controls, "Brightness");
@@ -439,42 +476,126 @@ internal sealed class WebcamService : AppService
         int target,
         WebcamControl exposure,
         WebcamControl gain,
+        bool isStarting,
         out bool isHolding
     )
     {
-
+        var now = DateTime.UtcNow;
         var brightness = ExposureController.MeteredBrightness(measurement, target);
+        var stops = ExposureMap.Stops(exposure.Setting.Value, gain.Setting.Value, gain);
+        var sceneLight = ExposureMap.SceneLight(measurement.Tones.Mean, stops);
+        var wasSettled = !_isExposureSettling;
+        var hasFace = measurement.Face is not null;
+        var isMeasurable = hasFace && ExposureController.IsMeasurable(brightness);
+
+        // What the last step did to the face says how strongly the camera responds to each stop
+        if (_beforeStep is { } before && isMeasurable)
+        {
+            _ = _map.LearnResponse(before.Brightness, before.Stops, brightness, stops);
+        }
+
+        _beforeStep = null;
+        var predicted = _map.Predict(sceneLight, target);
 
         // Looking away or leaning out of frame for a moment shouldn't change the exposure for the room
-        isHolding = measurement.Face is null && DateTime.UtcNow - _lastFaceAt < NoFaceHold;
-        var state = measurement.Face is not null ? "face" : isHolding ? "no face, holding" : "no face, whole frame";
+        isHolding = !hasFace && now - _lastFaceAt < NoFaceHold;
+        var state = hasFace ? "face" : isHolding ? "no face, holding" : "no face, whole frame";
 
-        var next = isHolding ? null : ExposureController.Next(brightness, target, exposure, gain);
+        // The face can't be measured yet (this frame has the old tones, or it's too dark or bright to find it):
+        // what the map learned for a scene this bright is the best guess, then the whole frame if it learned nothing
+        ExposureStep? next;
+        if (isHolding)
+        {
+            next = null;
+        }
+        else if (isStarting)
+        {
+            next = ExposureController.FromMap(predicted, exposure, gain);
+        }
+        else if (!hasFace && predicted is not null)
+        {
+            next = ExposureController.FromMap(predicted, exposure, gain);
+            state = "no face, from map";
+        }
+        else
+        {
+            next = ExposureController.Next(brightness, target, _map, predicted, exposure, gain);
+        }
+
+        // On target and steady: this is the right exposure for a scene this bright
+        if (next is null && hasFace && wasSettled && !isStarting && Math.Abs(target - brightness) <= ExposureController.Deadband)
+        {
+            _map.LearnScene(sceneLight, stops + _map.StopsToTarget(brightness, target), target, now);
+        }
+
+        _mapState = DescribeMap(predicted, exposure, gain);
 
         // The camera may have switched back to its own auto exposure when it reset
         if (next is null && (exposure.Setting.Auto || gain.Setting.Auto))
         {
-            next = (exposure.Setting.Value, gain.Setting.Value);
+            next = new ExposureStep(exposure.Setting.Value, gain.Setting.Value, "manual again");
         }
 
         if (next is not { } values)
         {
+            _isExposureSettling = false;
             return (state, exposure.Setting.Value, gain.Setting.Value);
         }
 
         Write(exposure, values.Exposure);
         Write(gain, values.Gain);
 
-        // Gain moves a little every second: only the exposure steps are worth logging
-        if (values.Exposure != exposure.Setting.Value)
+        var newStops = ExposureMap.Stops(values.Exposure, values.Gain, gain);
+        _isExposureSettling = Math.Abs(newStops - stops) >= SettlingStops;
+        if (isMeasurable && !isStarting)
+        {
+            _beforeStep = (stops, brightness);
+        }
+
+        // Gain moves a little every second: only the exposure steps and jumps are worth logging
+        if (values.Exposure != exposure.Setting.Value || _isExposureSettling)
         {
             LogInfo(
-                $"Exposure: {state}, brightness {brightness:0} for target {target}: "
-                + $"exposure {exposure.Setting.Value} → {values.Exposure}, gain {gain.Setting.Value} → {values.Gain}"
+                $"Exposure: {state}, {values.How}, brightness {brightness:0} for target {target}: "
+                + $"exposure {exposure.Setting.Value} → {values.Exposure}, gain {gain.Setting.Value} → {values.Gain} "
+                + $"({newStops - stops:+0.0;-0.0} stops, response {_map.Response:0.00})"
             );
         }
 
-        return (state, values.Exposure, values.Gain);
+        return ($"{state}, {values.How}", values.Exposure, values.Gain);
+    }
+
+    private string DescribeMap(double? predicted, WebcamControl exposure, WebcamControl gain)
+    {
+        var learned = $"{_map.SceneCount} light levels learned, response {_map.Response:0.00}";
+        if (predicted is not { } stops)
+        {
+            return $"{learned}, nothing to predict from yet";
+        }
+
+        var (exposureValue, gainValue) = ExposureController.Split(stops, exposure, gain);
+        return $"{learned}, expects exposure {exposureValue} · gain {gainValue} here";
+    }
+
+    /// <summary>
+    /// Saves what the exposure learned, at most every <see cref="MapSaveInterval"/> unless <paramref name="now"/> is set.
+    /// </summary>
+    private void SaveMap(bool now = false)
+    {
+        if (!_map.IsDirty || (!now && DateTime.UtcNow - _mapSavedAt < MapSaveInterval))
+        {
+            return;
+        }
+
+        _mapSavedAt = DateTime.UtcNow;
+        try
+        {
+            _store.SaveExposureMap(_map);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            LogError(e);
+        }
     }
 
     /// <returns>The white balance now set, null without the control.</returns>
@@ -558,6 +679,8 @@ internal sealed class WebcamService : AppService
     {
         LastReading = null;
         _focus.Reset();
+        _isExposureSettling = false;
+        _beforeStep = null;
 
         _camera?.Dispose();
         _camera = null;
@@ -566,7 +689,8 @@ internal sealed class WebcamService : AppService
         {
             var stopping = _meter;
             _meter = null;
-            LogInfo("Image: stopped measuring");
+            LogInfo($"Image: stopped measuring, exposure map: {_map.SceneCount} light levels learned, response {_map.Response:0.00}");
+            SaveMap(now: true);
             await stopping.DisposeAsync();
         }
     }

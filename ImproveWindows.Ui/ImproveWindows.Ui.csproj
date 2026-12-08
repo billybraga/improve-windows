@@ -17,6 +17,12 @@
     </ItemGroup>
 
     <ItemGroup>
+        <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+            <_Parameter1>ImproveWindows.Tests</_Parameter1>
+        </AssemblyAttribute>
+    </ItemGroup>
+
+    <ItemGroup>
         <None Remove="Resources\icons8-volume-64.ico"/>
         <Resource Include="Resources\icons8-volume-64.ico">
             <CopyToOutputDirectory>Never</CopyToOutputDirectory>

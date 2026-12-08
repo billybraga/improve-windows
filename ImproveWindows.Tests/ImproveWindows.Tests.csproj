@@ -3,6 +3,8 @@
     <PropertyGroup>
         <IsPackable>false</IsPackable>
         <IsTestProject>true</IsTestProject>
+        <!-- Same Windows SDK as ImproveWindows.Ui, to test its webcam controllers -->
+        <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     </PropertyGroup>
 
     <ItemGroup>
@@ -21,6 +23,7 @@
 
     <ItemGroup>
       <ProjectReference Include="..\ImproveWindows.Core\ImproveWindows.Core.csproj" />
+      <ProjectReference Include="..\ImproveWindows.Ui\ImproveWindows.Ui.csproj" />
     </ItemGroup>
 
 </Project>

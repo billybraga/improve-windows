@@ -32,7 +32,8 @@ internal sealed record Measurement(double Brightness, double Highlights, FaceBox
 
 /// <param name="Shadows">Luma (0-255) that only the darkest 2% of the frame stays below: well above 0 and blacks look washed out grey.</param>
 /// <param name="Highlights">Luma that only the brightest 2% of the frame goes above: at 255 and highlights are clipped.</param>
-internal sealed record FrameTones(double Shadows, double Highlights);
+/// <param name="Mean">Average luma of the whole frame, which says how much light the scene sends (face or not).</param>
+internal sealed record FrameTones(double Shadows, double Highlights, double Mean);
 
 /// <summary>
 /// Measures the brightness of the face from the stream another app (Teams) already has open, in shared read-only mode,
@@ -315,7 +316,8 @@ internal sealed class BrightnessMeter : IAsyncDisposable
             }
         }
 
-        return new FrameTones(Percentile(histogram, FrameShadowsPercentile), Percentile(histogram, FrameHighlightsPercentile));
+        var (mean, _) = Summarize(histogram);
+        return new FrameTones(Percentile(histogram, FrameShadowsPercentile), Percentile(histogram, FrameHighlightsPercentile), mean);
     }
 
     private NeutralColor? MeasureNeutral(BitmapBounds? face)
