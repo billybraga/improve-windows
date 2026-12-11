@@ -46,6 +46,7 @@ internal sealed class WindowService : AppService
     private CancellationTokenSource? _layoutDuringMeetingCts;
     private Task? _layoutDuringMeetingTask;
     private AutomationElement? _teamsMainWindow;
+    private HWND? _teamsMeetingWindowHandle;
     private readonly object _lock = new();
     private AutomationElement.AutomationElementInformation? _movingWindow;
     private AutomationElement? _firstApolloWindow;
@@ -205,6 +206,7 @@ internal sealed class WindowService : AppService
             _layoutDuringMeetingTask = null;
             _meetingState = MeetingState.None;
             _teamsMainWindow = null;
+            _teamsMeetingWindowHandle = null;
             _firstApolloWindow = null;
             _meetingWindowShareActive = false;
             _teamsMeeting = null;
@@ -455,11 +457,6 @@ internal sealed class WindowService : AppService
         return HasVisualState(automationElement, WindowVisualState.Maximized);
     }
 
-    private static bool IsMinimized(AutomationElement automationElement)
-    {
-        return HasVisualState(automationElement, WindowVisualState.Minimized);
-    }
-
     private static bool HasVisualState(AutomationElement automationElement, WindowVisualState state)
     {
         try
@@ -655,7 +652,9 @@ internal sealed class WindowService : AppService
 
                         await Task.Delay(500, cancellationToken);
 
-                        if (_meetingState == MeetingState.Thumbnail)
+                        // Still minimized: the meeting isn't back on screen
+                        if (_meetingState == MeetingState.Thumbnail
+                            && !(_teamsMeetingWindowHandle is { } meetingWindowHandle && PInvoke.IsIconic(meetingWindowHandle)))
                         {
                             UpdateMeetingLayout(MeetingState.Window, cancellationToken);
                         }
@@ -1023,13 +1022,17 @@ internal sealed class WindowService : AppService
                 }
             );
 
+            var meetingWindowHandle = new HWND(new IntPtr(automationElement.Current.NativeWindowHandle));
+            _teamsMeetingWindowHandle = meetingWindowHandle;
+
             // Minimized when the service starts while the meeting is in compact view: restoring it would leave compact view
-            if (!IsMinimized(automationElement))
+            var wasMinimized = PInvoke.IsIconic(meetingWindowHandle);
+            if (!wasMinimized)
             {
                 PutWindowInQuadrant(automationElement, true, true, WindowPosInsertAfter.None);
             }
 
-            UpdateMeetingLayout(MeetingState.Window, serviceCancellationToken);
+            UpdateMeetingLayout(wasMinimized ? MeetingState.Thumbnail : MeetingState.Window, serviceCancellationToken);
 
             LogInfo("Teams meeting started");
 
@@ -1040,12 +1043,24 @@ internal sealed class WindowService : AppService
                     return;
                 }
 
-                if (!_meetingWindowShareActive)
+                // Minimizing the meeting window doesn't always open the compact view, so the window state drives the layout too
+                var isMinimized = PInvoke.IsIconic(meetingWindowHandle);
+                if (isMinimized != wasMinimized)
                 {
-                    // ClickOnOpenContentInNewWindow(automationElement);
+                    wasMinimized = isMinimized;
+                    LogInfo($"Teams meeting window {(isMinimized ? "minimized" : "restored")}");
+
+                    if (isMinimized && _meetingState == MeetingState.Window)
+                    {
+                        UpdateMeetingLayout(MeetingState.Thumbnail, serviceCancellationToken);
+                    }
+                    else if (!isMinimized && _meetingState == MeetingState.Thumbnail)
+                    {
+                        UpdateMeetingLayout(MeetingState.Window, serviceCancellationToken);
+                    }
                 }
 
-                await Task.Delay(1000, meetingCancellationToken);
+                await Task.Delay(250, meetingCancellationToken);
             }
         }
         catch (OperationCanceledException oce)
@@ -1060,6 +1075,7 @@ internal sealed class WindowService : AppService
         {
             LogInfo("Meeting task finishing");
             _meetingWindowShareActive = false;
+            _teamsMeetingWindowHandle = null;
             UpdateMeetingLayout(MeetingState.None, serviceCancellationToken);
             LogInfo("Meeting task finished");
         }
