@@ -91,9 +91,11 @@ internal static class NetUtils
             return wlanClient
                 .Interfaces
                 .Where(
-                    x =>
-                        x.Name.Contains("wi-fi", StringComparison.OrdinalIgnoreCase)
-                        && !x.Name.Contains("virtual", StringComparison.OrdinalIgnoreCase)
+                    // Everything the WLAN API enumerates is wireless; the adapter can be renamed
+                    // (e.g. "WiFi" instead of "Wi-Fi"), so only filter out virtual adapters.
+                    x => x.NetworkInterface is { } networkInterface
+                        && !networkInterface.Name.Contains("virtual", StringComparison.OrdinalIgnoreCase)
+                        && !networkInterface.Description.Contains("virtual", StringComparison.OrdinalIgnoreCase)
                 )
                 .ToArray();
         }
