@@ -67,6 +67,12 @@ internal sealed class WebcamService : AppService
     // Reset when face exposure turns off, so turning it on (or starting the app with it on) starts from good values
     private bool _startingTonesWritten;
 
+    // Small drifts must last a few seconds before they're corrected, and once corrected the setting rests until the image
+    // is clearly off again, so the picture doesn't shift a little every second when someone moves or the light flickers
+    private readonly Patience _exposurePatience = new(settle: ExposureController.Deadband, wake: 14, immediate: 40, ticks: 3);
+    private readonly Patience _whiteBalancePatience = new(settle: 0.03, wake: 0.06, immediate: 0.2, ticks: 4);
+    private readonly Patience _contrastPatience = new(settle: 0, wake: 0, immediate: double.MaxValue, ticks: 5);
+
     /// <summary>
     /// The exposure settings in effect: while the settings window is open, the ones being edited, live.
     /// </summary>
@@ -427,6 +433,10 @@ internal sealed class WebcamService : AppService
         if (controls.TryGetValue("Contrast", out var contrast))
         {
             var next = changed || isHolding ? null : ToneController.NextContrast(measurement.Tones, contrast);
+            if (!_contrastPatience.Confirm(next is { } wanted ? Math.Sign(wanted - contrast.Setting.Value) : 0))
+            {
+                next = null;
+            }
             if (next is null && contrast.Setting.Auto)
             {
                 next = contrast.Setting.Value;
@@ -519,7 +529,7 @@ internal sealed class WebcamService : AppService
         }
         else
         {
-            next = ExposureController.Next(brightness, target, _map, predicted, exposure, gain);
+            next = PatientStep(brightness, target, predicted, exposure, gain, ref state);
         }
 
         // On target and steady: this is the right exposure for a scene this bright
@@ -565,6 +575,24 @@ internal sealed class WebcamService : AppService
         return ($"{state}, {values.How}", values.Exposure, values.Gain);
     }
 
+    /// <summary>
+    /// The measured step, once <see cref="_exposurePatience"/> says the error is worth correcting.
+    /// </summary>
+    private ExposureStep? PatientStep(double brightness, int target, double? predicted, WebcamControl exposure, WebcamControl gain, ref string state)
+    {
+        // Clipped, how far off it is can't be told: always worth fixing right away. On target, Next only rebalances.
+        var error = target - brightness;
+        var isOnTarget = Math.Abs(error) <= ExposureController.Deadband;
+        var shouldCorrect = _exposurePatience.ShouldCorrect(error) || !ExposureController.IsMeasurable(brightness);
+        if (!shouldCorrect && !isOnTarget)
+        {
+            state += ", waiting";
+            return null;
+        }
+
+        return ExposureController.Next(brightness, target, _map, predicted, exposure, gain);
+    }
+
     private string DescribeMap(double? predicted, WebcamControl exposure, WebcamControl gain)
     {
         var learned = $"{_map.SceneCount} light levels learned, response {_map.Response:0.00}";
@@ -606,7 +634,10 @@ internal sealed class WebcamService : AppService
             return null;
         }
 
-        var next = WhiteBalanceController.Next(measurement.Neutral, whiteBalance, tint);
+        var next = measurement.Neutral is { Share: >= WhiteBalanceController.MinNeutralShare } neutral
+            && _whiteBalancePatience.ShouldCorrect(WhiteBalanceController.Error(neutral, tint))
+                ? WhiteBalanceController.Next(neutral, whiteBalance, tint)
+                : null;
         if (next is null && whiteBalance.Setting.Auto)
         {
             next = whiteBalance.Setting.Value;
@@ -681,6 +712,9 @@ internal sealed class WebcamService : AppService
         _focus.Reset();
         _isExposureSettling = false;
         _beforeStep = null;
+        _exposurePatience.Reset();
+        _whiteBalancePatience.Reset();
+        _contrastPatience.Reset();
 
         _camera?.Dispose();
         _camera = null;

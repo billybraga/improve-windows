@@ -19,7 +19,7 @@ internal static class WhiteBalanceController
 
     // About how much the temperature moves the blue / red ratio, kept low so it settles without overshooting
     private const double KelvinPerLogRatio = 3000;
-    private const int MaxStep = 250;
+    private const int MaxStep = 150;
 
     /// <summary>
     /// The log of the blue / red ratio the grey parts should have: below 0 (less blue) when warmer.

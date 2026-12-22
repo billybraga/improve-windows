@@ -27,7 +27,7 @@ internal static class ToneController
     private const double MaxHighlightsToRaise = 245;
     private const double ClippedHighlights = 252;
 
-    private const int ContrastStepsInRange = 64;
+    private const int ContrastStepsInRange = 128;
 
     // Up to this share of the range above the default: more looks harsh
     private const double MaxContrastAboveDefault = 0.25;
