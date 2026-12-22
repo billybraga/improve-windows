@@ -34,7 +34,8 @@ internal sealed partial class WebcamSettingsWindow
         ExposureEnabled.IsChecked == true,
         (int) Math.Round(ExposureTarget.Value),
         WhiteBalanceEnabled.IsChecked == true,
-        FocusEnabled.IsChecked == true
+        FocusEnabled.IsChecked == true,
+        (int) Math.Round(Tint.Value)
     );
 
     private sealed record Row(WebcamControl Control, Slider Slider, Button Minus, Button Plus, Label Value, CheckBox? Auto)
@@ -70,6 +71,8 @@ internal sealed partial class WebcamSettingsWindow
         FocusEnabled.IsChecked = service.Exposure.Focus;
         ExposureTarget.Value = service.Exposure.TargetBrightness;
         ExposureTargetValue.Content = service.Exposure.TargetBrightness;
+        Tint.Value = service.Exposure.Tint;
+        TintValue.Content = DescribeTint(service.Exposure.Tint);
         _isReady = true;
 
         UpdateEnabledStates();
@@ -226,12 +229,29 @@ internal sealed partial class WebcamSettingsWindow
         _service.EditExposure(Exposure);
     }
 
+    private void TintChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_isReady)
+        {
+            return;
+        }
+
+        TintValue.Content = DescribeTint((int) Math.Round(Tint.Value));
+        _service.EditExposure(Exposure);
+    }
+
+    private static string DescribeTint(int tint)
+    {
+        return tint.ToString("+0;-0;0", CultureInfo.CurrentCulture) + "%";
+    }
+
     /// <summary>
     /// The face box and numbers the service works from, so what it does can be checked against the preview.
     /// </summary>
     private void ShowExposureReading()
     {
         ExposureTargetRow.IsEnabled = ExposureEnabled.IsChecked == true;
+        TintRow.IsEnabled = WhiteBalanceEnabled.IsChecked == true;
 
         var settings = Exposure;
         var reading = _service.LastReading;
@@ -245,7 +265,7 @@ internal sealed partial class WebcamSettingsWindow
 
         WhiteBalanceLive.Text = !settings.WhiteBalance ? off
             : reading is null ? notMeasuring
-            : DescribeWhiteBalance(reading);
+            : DescribeWhiteBalance(reading, settings.Tint);
 
         FocusLive.Text = !settings.Focus ? off
             : reading is null ? notMeasuring
@@ -287,7 +307,7 @@ internal sealed partial class WebcamSettingsWindow
         }
     }
 
-    private static string DescribeWhiteBalance(ExposureReading reading)
+    private static string DescribeWhiteBalance(ExposureReading reading, int tint)
     {
         if (reading.Measurement.Neutral is not { } neutral || neutral.Share < WhiteBalanceController.MinNeutralShare)
         {
@@ -295,8 +315,10 @@ internal sealed partial class WebcamSettingsWindow
         }
 
         var ratio = neutral.BlueToRed;
-        var verdict = Math.Abs(Math.Log(ratio)) <= 0.03 ? "neutral" : ratio > 1 ? "too blue, warming" : "too orange, cooling";
-        return $"Grey areas {neutral.Share:P0} of the image · blue/red {ratio:0.00} → {verdict} · white balance {reading.WhiteBalance}K";
+        var target = Math.Exp(WhiteBalanceController.TargetLogRatio(tint));
+        var verdict = WhiteBalanceController.IsOnTarget(neutral, tint) ? "on target"
+            : WhiteBalanceController.Error(neutral, tint) > 0 ? "too blue, warming" : "too orange, cooling";
+        return $"Grey areas {neutral.Share:P0} of the image · blue/red {ratio:0.00} (target {target:0.00}) → {verdict} · white balance {reading.WhiteBalance}K";
     }
 
     private void ShowFace(FaceBox? face)

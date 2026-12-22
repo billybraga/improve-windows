@@ -58,10 +58,27 @@
                 <CheckBox Name="WhiteBalanceEnabled" Margin="0,12,0,0" Click="ExposureEnabledClick">
                     Balance colors (this app sets White balance instead of the camera)
                 </CheckBox>
+                <Grid Name="TintRow">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="160"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="50"/>
+                    </Grid.ColumnDefinitions>
+                    <Label Grid.Column="0" VerticalAlignment="Center">Tint</Label>
+                    <TextBlock Grid.Column="1" VerticalAlignment="Center" Foreground="Gray" Margin="4,0">cooler</TextBlock>
+                    <Slider Name="Tint" Grid.Column="2" Minimum="-20" Maximum="20" SmallChange="1" LargeChange="5"
+                            TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center"
+                            ValueChanged="TintChanged"/>
+                    <TextBlock Grid.Column="3" VerticalAlignment="Center" Foreground="Gray" Margin="4,0">warmer</TextBlock>
+                    <Label Name="TintValue" Grid.Column="4" VerticalAlignment="Center"/>
+                </Grid>
                 <TextBlock Name="WhiteBalanceLive" Margin="5,5,5,0" FontFamily="Consolas" TextWrapping="Wrap"/>
                 <TextBlock Margin="5,5,5,0" Foreground="Gray" TextWrapping="Wrap">
                     The nearly grey parts of the image outside the face (walls, sheets, …) should come out grey: the white
-                    balance temperature moves until their blue and red are within 3% of each other.
+                    balance temperature moves until their blue and red are within 3% of each other. Tint makes them come
+                    out that much warmer (less blue) or cooler (more blue) than grey instead.
                 </TextBlock>
 
                 <CheckBox Name="FocusEnabled" Margin="0,12,0,0" Click="ExposureEnabledClick">

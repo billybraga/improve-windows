@@ -6,7 +6,8 @@ namespace ImproveWindows.Ui.Webcam;
 /// <param name="Enabled">Exposure, Gain, Brightness and Contrast, to keep the face at <paramref name="TargetBrightness"/> (0-255) without blowing out its highlights.</param>
 /// <param name="WhiteBalance">White balance, so the nearly grey parts of the image come out grey.</param>
 /// <param name="Focus">Focus, on the face.</param>
-internal sealed record ExposureSettings(bool Enabled, int TargetBrightness, bool WhiteBalance = false, bool Focus = false)
+/// <param name="Tint">With <paramref name="WhiteBalance"/>, how much warmer (positive) or cooler (negative) than grey the grey parts come out, in percent of their blue / red ratio.</param>
+internal sealed record ExposureSettings(bool Enabled, int TargetBrightness, bool WhiteBalance = false, bool Focus = false, int Tint = 0)
 {
     public static readonly ExposureSettings Default = new(false, 125);
 

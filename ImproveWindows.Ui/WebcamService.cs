@@ -175,7 +175,7 @@ internal sealed class WebcamService : AppService
 
         LogInfo(
             $"Driven by this service: exposure {(exposure.Enabled ? $"on, target brightness {exposure.TargetBrightness}" : "off")}, "
-            + $"white balance {(exposure.WhiteBalance ? "on" : "off")}, focus {(exposure.Focus ? "on" : "off")}"
+            + $"white balance {(exposure.WhiteBalance ? $"on, tint {exposure.Tint:+0;-0;0}%" : "off")}, focus {(exposure.Focus ? "on" : "off")}"
         );
     }
 
@@ -328,7 +328,7 @@ internal sealed class WebcamService : AppService
         var (state, exposure, gain, brightness, contrast) = settings.Enabled && !_focus.IsBusy
             ? AdjustExposure(measurement, settings.TargetBrightness, controls)
             : ("exposure off", Value(controls, "Exposure"), Value(controls, "Gain"), Value(controls, "Brightness"), Value(controls, "Contrast"));
-        var whiteBalance = settings.WhiteBalance && !_focus.IsBusy ? AdjustWhiteBalance(measurement, controls) : null;
+        var whiteBalance = settings.WhiteBalance && !_focus.IsBusy ? AdjustWhiteBalance(measurement, settings.Tint, controls) : null;
 
         LastReading = new ExposureReading(
             measurement,
@@ -599,14 +599,14 @@ internal sealed class WebcamService : AppService
     }
 
     /// <returns>The white balance now set, null without the control.</returns>
-    private int? AdjustWhiteBalance(Measurement measurement, Dictionary<string, WebcamControl> controls)
+    private int? AdjustWhiteBalance(Measurement measurement, int tint, Dictionary<string, WebcamControl> controls)
     {
         if (!controls.TryGetValue("WhiteBalance", out var whiteBalance))
         {
             return null;
         }
 
-        var next = WhiteBalanceController.Next(measurement.Neutral, whiteBalance);
+        var next = WhiteBalanceController.Next(measurement.Neutral, whiteBalance, tint);
         if (next is null && whiteBalance.Setting.Auto)
         {
             next = whiteBalance.Setting.Value;
