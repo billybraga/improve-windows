@@ -26,3 +26,5 @@ MFShutdown
 MF_VERSION
 MFSTARTUP_FULL
 IsIconic
+IsWindowVisible
+IsWindow

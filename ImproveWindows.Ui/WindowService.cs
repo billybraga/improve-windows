@@ -47,6 +47,7 @@ internal sealed class WindowService : AppService
     private Task? _layoutDuringMeetingTask;
     private AutomationElement? _teamsMainWindow;
     private HWND? _teamsMeetingWindowHandle;
+    private HWND? _teamsThumbnailHandle;
     private readonly object _lock = new();
     private AutomationElement.AutomationElementInformation? _movingWindow;
     private AutomationElement? _firstApolloWindow;
@@ -207,6 +208,7 @@ internal sealed class WindowService : AppService
             _meetingState = MeetingState.None;
             _teamsMainWindow = null;
             _teamsMeetingWindowHandle = null;
+            _teamsThumbnailHandle = null;
             _firstApolloWindow = null;
             _meetingWindowShareActive = false;
             _teamsMeeting = null;
@@ -628,8 +630,11 @@ internal sealed class WindowService : AppService
     {
         LogInfo($"Teams thumbnail opened ({size.Width}x{size.Height})");
 
+        var thumbnailHandle = new HWND(new IntPtr(automationElement.Current.NativeWindowHandle));
+        _teamsThumbnailHandle = thumbnailHandle;
+
         _ = PInvoke.SetWindowPos(
-            new HWND(new IntPtr(automationElement.Current.NativeWindowHandle)),
+            thumbnailHandle,
 
             // Keep the thumbnail top-most
             WindowPosInsertAfter.TopMost.Value,
@@ -652,9 +657,9 @@ internal sealed class WindowService : AppService
 
                         await Task.Delay(500, cancellationToken);
 
-                        // Still minimized: the meeting isn't back on screen
+                        // Still minimized or hidden: the meeting isn't back on screen
                         if (_meetingState == MeetingState.Thumbnail
-                            && !(_teamsMeetingWindowHandle is { } meetingWindowHandle && PInvoke.IsIconic(meetingWindowHandle)))
+                            && !(_teamsMeetingWindowHandle is { } meetingWindowHandle && !IsOnScreen(meetingWindowHandle)))
                         {
                             UpdateMeetingLayout(MeetingState.Window, cancellationToken);
                         }
@@ -1025,8 +1030,8 @@ internal sealed class WindowService : AppService
             var meetingWindowHandle = new HWND(new IntPtr(automationElement.Current.NativeWindowHandle));
             _teamsMeetingWindowHandle = meetingWindowHandle;
 
-            // Minimized when the service starts while the meeting is in compact view: restoring it would leave compact view
-            var wasMinimized = PInvoke.IsIconic(meetingWindowHandle);
+            // Minimized (or hidden) when the service starts while the meeting is in compact view: restoring it would leave compact view
+            var wasMinimized = !IsOnScreen(meetingWindowHandle);
             if (!wasMinimized)
             {
                 PutWindowInQuadrant(automationElement, true, true, WindowPosInsertAfter.None);
@@ -1036,6 +1041,8 @@ internal sealed class WindowService : AppService
 
             LogInfo("Teams meeting started");
 
+            var wasThumbnailOnScreen = false;
+
             while (!meetingCancellationToken.IsCancellationRequested)
             {
                 if (!IsAlive(automationElement))
@@ -1043,12 +1050,13 @@ internal sealed class WindowService : AppService
                     return;
                 }
 
-                // Minimizing the meeting window doesn't always open the compact view, so the window state drives the layout too
-                var isMinimized = PInvoke.IsIconic(meetingWindowHandle);
+                // Minimizing the meeting window doesn't always open the compact view, so the window state drives the layout too.
+                // During a screen share Teams hides the meeting window instead of minimizing it, and shows it again once the share stops
+                var isMinimized = !IsOnScreen(meetingWindowHandle);
                 if (isMinimized != wasMinimized)
                 {
                     wasMinimized = isMinimized;
-                    LogInfo($"Teams meeting window {(isMinimized ? "minimized" : "restored")}");
+                    LogInfo($"Teams meeting window {(isMinimized ? "minimized or hidden" : "restored")}");
 
                     if (isMinimized && _meetingState == MeetingState.Window)
                     {
@@ -1059,6 +1067,16 @@ internal sealed class WindowService : AppService
                         UpdateMeetingLayout(MeetingState.Window, serviceCancellationToken);
                     }
                 }
+
+                // The compact view can also be hidden instead of closed (e.g. when a screen share stops)
+                var isThumbnailOnScreen = _teamsThumbnailHandle is { } thumbnailHandle && IsOnScreen(thumbnailHandle);
+                if (wasThumbnailOnScreen && !isThumbnailOnScreen && !isMinimized && _meetingState == MeetingState.Thumbnail)
+                {
+                    LogInfo("Teams thumbnail gone while the meeting window is on screen");
+                    UpdateMeetingLayout(MeetingState.Window, serviceCancellationToken);
+                }
+
+                wasThumbnailOnScreen = isThumbnailOnScreen;
 
                 await Task.Delay(250, meetingCancellationToken);
             }
@@ -1076,6 +1094,7 @@ internal sealed class WindowService : AppService
             LogInfo("Meeting task finishing");
             _meetingWindowShareActive = false;
             _teamsMeetingWindowHandle = null;
+            _teamsThumbnailHandle = null;
             UpdateMeetingLayout(MeetingState.None, serviceCancellationToken);
             LogInfo("Meeting task finished");
         }
@@ -1239,6 +1258,16 @@ internal sealed class WindowService : AppService
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Exists, shown and not minimized.
+    /// </summary>
+    private static bool IsOnScreen(HWND windowHandle)
+    {
+        return PInvoke.IsWindow(windowHandle)
+            && PInvoke.IsWindowVisible(windowHandle)
+            && !PInvoke.IsIconic(windowHandle);
     }
 
     private static bool IsAlive(AutomationElement automationElement)
